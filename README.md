@@ -25,7 +25,9 @@ projeto_bkb/
     │   └── image_generator.py       # Formata sugestões de imagens para o perfil Visual
     ├── pdf/
     │   ├── leitor_pdf.py            # Converte PDF → Markdown (pymupdf4llm)
-    │   └── gerador_html.py          # Renderiza Markdown → HTML pronto para impressão
+    │   ├── gerador_html.py          # Renderiza Markdown → HTML com capa, pronto para impressão
+    │   └── assets/
+    │       └── ufma_logo.png        # Logo usada na capa (embutida como data URI)
     └── utils/
         └── progresso.py             # Heartbeat de progresso para chamadas bloqueantes (LLM)
 ```
@@ -63,9 +65,15 @@ Para perfis **Visuais**, a IA insere tags `[SUGESTAO_IMAGEM]`. Este módulo iden
 Um passo de segurança que varre o material adaptado em busca de sintaxe LaTeX residual (como `$...$`), convertendo-a para caracteres **Unicode** (como ¬, ∧, ∨, →). Isso garante que o material final seja legível em qualquer dispositivo sem necessidade de bibliotecas matemáticas complexas.
 
 ### 6. Geração da Página HTML Final (`modulos/pdf/gerador_html.py`)
-O material é renderizado em uma **página HTML autocontida** (CSS embutido, sem dependências externas), com tema inspirado no GitHub e cabeçalho personalizado. A página abre automaticamente no navegador ao final da execução. Caso queira uma versão em PDF, o próprio aluno usa a impressão nativa do navegador (`Ctrl+P` / `⌘+P` → *“Salvar como PDF”*) — a página não adiciona botões para isso, já que o navegador resolve nativamente.
+O material é renderizado em uma **página HTML autocontida** (CSS, SVG e logo embutidos; nenhuma dependência externa ou de rede), com identidade visual institucional. A página abre automaticamente no navegador ao final da execução. Para gerar o PDF, o aluno usa a impressão nativa do navegador (`Ctrl+P` / `⌘+P` → *“Salvar como PDF”*) — a página não adiciona botões para isso, já que o navegador resolve nativamente.
 
-O CSS inclui regras `@media print` que preparam essa impressão nativa: as cores de fundo são preservadas, o tamanho de página é A4 com margens de 2 cm, títulos não ficam órfãos no fim da página, e tabelas, blocos de código e citações não são quebrados no meio entre páginas.
+**Capa A4** com logo da UFMA, identificação do CCIA e ilustração em SVG (formas geométricas, perfil com trilhas de circuito e rede de nós). O título e o subtítulo são extraídos automaticamente do próprio material — o primeiro `#` vira título e o primeiro parágrafo de texto corrido vira subtítulo —, com o corpo do título ajustado ao comprimento para caber na coluna. O perfil ILS do aluno e a data de geração ficam no rodapé da capa.
+
+**Paleta institucional:** vinho `#6B1230` (títulos e bordas), dourado `#E8B22E` (filetes e barras laterais), turquesa `#1E8F8A` (marcadores e blocos de código), creme `#F5F1EA` (fundos). Títulos de seção com barra dourada à esquerda, texto justificado com hifenização, tabelas com cabeçalho creme que se repete quando a tabela quebra entre páginas.
+
+**Regras `@media print`:** cores de fundo preservadas (`print-color-adjust: exact`), A4 com margens de 25 × 22 mm, controle de órfãs/viúvas, e tabelas, blocos de código e citações que não quebram no meio. A capa usa uma **`@page` nomeada com margem zero**, o que faz o fundo e a ilustração sangrarem até a borda do papel.
+
+> **Crédito:** a identidade visual (capa, paleta e estilo do conteúdo) foi portada do trabalho de [Juliana Costa](https://github.com/JulianaCosta01/api-personalizacao-inteligente), onde foi originalmente escrita para o WeasyPrint. A adaptação para impressão pelo navegador está descrita no [CHANGELOG.md](CHANGELOG.md).
 
 > **Por que HTML em vez de gerar o PDF direto?** A geração de PDF no servidor dependia do WeasyPrint, que por sua vez exige as bibliotecas de sistema Pango e Cairo (instalação via Homebrew no macOS, `apt-get` no Linux) — a maior fonte de atrito de instalação do projeto. Imprimindo pelo navegador, o projeto passa a depender apenas de bibliotecas Python puras.
 
