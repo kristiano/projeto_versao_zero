@@ -56,6 +56,54 @@ def detectar_vazamento_raciocinio(texto: str) -> list:
 # estimar quantos blocos um material vai gerar antes de iniciar a adaptação.
 TAMANHO_BLOCO = 8000
 
+# Quantos caracteres do material-fonte serão adaptados. Materiais longos geram
+# documentos extensos demais para uma sessão de avaliação com alunos — o objetivo
+# ali é julgar se a adaptação faz sentido, não percorrer a disciplina inteira.
+# Use 0 para adaptar o material completo.
+LIMITE_DO_RECORTE = 14000
+
+# Teto de expansão da adaptação em relação ao trecho original. Sem ele a saída
+# variou de 1,6x a 4,2x a partir da MESMA fonte, o que torna o tamanho final
+# (e portanto o número de páginas) imprevisível.
+FATOR_DE_EXPANSAO_MAXIMO = 2.0
+
+# Abaixo desta fração do limite, cortar no título descartaria conteúdo demais
+# (acontece em materiais com títulos esparsos); nesse caso vale mais cortar em
+# fim de parágrafo e aproveitar o orçamento.
+_FRACAO_MINIMA_DO_RECORTE = 0.6
+
+
+def limitar_escopo(texto: str, limite: int = LIMITE_DO_RECORTE):
+    """
+    Reduz o material a um recorte que termina em fronteira de seção.
+
+    Corta no último título Markdown antes de `limite`, para o material terminar
+    num ponto coerente em vez de no meio de uma explicação. Se o título mais
+    próximo desperdiçar boa parte do orçamento, recua até a última quebra de
+    parágrafo. Materiais sem estrutura nenhuma caem no corte por parágrafo.
+
+    Retorna (texto_recortado, foi_recortado).
+    """
+    if limite <= 0 or len(texto) <= limite:
+        return texto, False
+
+    # O título da posição 0 abre o documento: cortar nele deixaria o recorte vazio.
+    titulos = [
+        m.start() for m in re.finditer(r'^#{1,6}\s+\S', texto, re.MULTILINE) if m.start() > 0
+    ]
+    candidatos = [p for p in titulos if p <= limite]
+
+    corte = 0
+    if candidatos and candidatos[-1] >= limite * _FRACAO_MINIMA_DO_RECORTE:
+        corte = candidatos[-1]
+    else:
+        corte = texto.rfind("\n\n", 0, limite)
+
+    if corte <= 0:
+        corte = limite
+
+    return texto[:corte].rstrip(), True
+
 
 def dividir_em_blocos(texto: str, tamanho_maximo: int = TAMANHO_BLOCO) -> list:
     """
@@ -101,7 +149,12 @@ def dividir_em_blocos(texto: str, tamanho_maximo: int = TAMANHO_BLOCO) -> list:
     return blocos
 
 
-def adaptar_material(dimensoes: dict, assunto: str, texto: str) -> str:
+def adaptar_material(
+    dimensoes: dict,
+    assunto: str,
+    texto: str,
+    fator_expansao_maximo: float = FATOR_DE_EXPANSAO_MAXIMO,
+) -> str:
     """
     Adapta o material didático ao perfil de aprendizagem do aluno.
     Divide o texto em blocos para garantir cobertura total e profundidade.
@@ -110,6 +163,9 @@ def adaptar_material(dimensoes: dict, assunto: str, texto: str) -> str:
     dimensoes: dicionário com as 4 dimensões do Felder-Silverman
     assunto  : nome do capítulo/assunto escolhido pelo aluno
     texto    : conteúdo extraído do PDF
+    fator_expansao_maximo: teto de expansão da resposta de cada bloco em relação
+                           ao trecho original, para tornar o tamanho final (e o
+                           número de páginas) previsível
 
     Retorna:
     material_adaptado: string com o material personalizado
@@ -147,15 +203,45 @@ def adaptar_material(dimensoes: dict, assunto: str, texto: str) -> str:
         "   - Se **Intuitivo**: Priorize a teoria subjacente, as conexões conceituais, modelos abstratos e a busca por padrões ou inovações.\n"
         "2. **Eixo de Entrada:**\n"
         + (
-            "   - O aluno é **Visual**: Identifique pontos onde representações gráficas (fluxogramas, diagramas, esquemas ou mapas mentais) facilitariam a compreensão. Insira o bloco:\n"
+            "   - O aluno é **Visual**: é **OBRIGATÓRIO** inserir sugestões de imagem neste bloco. "
+            "Insira de **1 a 3** blocos (um por conceito que ganharia com uma representação gráfica — "
+            "fluxograma, diagrama, esquema, mapa mental, linha de tempo), exatamente neste formato, "
+            "em linha própria, no ponto do texto onde a figura ajudaria:\n"
             "     [SUGESTAO_IMAGEM: <prompt em inglês detalhado: contexto, descrição visual, formas, vetores, sem textos longos>]\n"
+            "   - **UMA SUGESTÃO DE IMAGEM NÃO É CONTEÚDO NOVO NEM CONTEÚDO EXTERNO:** ela apenas "
+            "representa graficamente algo que JÁ ESTÁ no trecho original. Por isso ela NÃO viola a "
+            "restrição de escopo, NÃO conta como expansão do material e seus caracteres NÃO contam "
+            "para o limite de extensão do bloco. Não deixe de inserí-las por medo de extrapolar regras.\n"
+            "   - Cada prompt deve descrever APENAS elementos presentes no trecho (os mesmos nomes, "
+            "valores e relações). Nunca ilustre um conceito que o material não traz.\n"
             if dimensoes['entrada'] == 'Visual' else
             "   - O aluno é **Verbal**: Utilize explicações textuais ricas, analogias narrativas e discussões escritas detalhadas. "
             "**NÃO insira nenhuma tag [SUGESTAO_IMAGEM]. O aluno NÃO é visual — NÃO gere prompts de imagem sob nenhuma circunstância.**\n"
         )
         + "3. **Eixo de Processamento:**\n"
-        "   - Se **Ativo**: Proponha desafios rápidos, atividades práticas ou simulações que exijam interação imediata com o conteúdo.\n"
-        "   - Se **Reflexivo**: Insira pausas para análise profunda e perguntas que incentivem a conexão com conhecimentos prévios.\n"
+        + (
+            "   - O aluno é **Ativo**: é **OBRIGATÓRIO** inserir, logo após cada subtópico principal do "
+            "trecho, um bloco de atividade imediata, exatamente neste formato, em linha própria:\n"
+            "     [TENTE_AGORA: <tarefa curta e executável sobre o que acabou de ser apresentado: fazer, "
+            "testar, montar, classificar ou discutir com um colega>]\n"
+            "   - Mínimo de 2 blocos [TENTE_AGORA] por resposta (1 se o trecho tiver um único subtópico). "
+            "NÃO inclua a resposta da tarefa: quem resolve é o aluno.\n"
+            "   - **PROIBIDO** inserir blocos [PARE_E_REFLITA] ou pausas de reflexão silenciosa como "
+            "atividade principal: este aluno aprende fazendo.\n"
+            if dimensoes['processamento'] == 'Ativo' else
+            "   - O aluno é **Reflexivo**: é **OBRIGATÓRIO** inserir, logo após cada subtópico principal "
+            "do trecho, um bloco de pausa para reflexão, exatamente neste formato, em linha própria:\n"
+            "     [PARE_E_REFLITA: <pergunta aberta sobre o que acabou de ser apresentado, para o aluno "
+            "pensar e responder por escrito antes de avançar>]\n"
+            "   - Mínimo de 2 blocos [PARE_E_REFLITA] por resposta (1 se o trecho tiver um único "
+            "subtópico). NÃO inclua a resposta da pergunta: quem reflete é o aluno.\n"
+            "   - **PROIBIDO** inserir blocos [TENTE_AGORA], tarefas em grupo ou atividades de execução "
+            "imediata como atividade principal: este aluno aprende refletindo antes de agir.\n"
+        )
+        + "   - **ESSES BLOCOS NÃO SÃO CONTEÚDO NOVO NEM EXERCÍCIOS NOVOS:** são atividades sobre o que "
+        "JÁ ESTÁ no trecho (mesmos conceitos, mesmos exemplos, mesmos termos do professor). Por isso NÃO "
+        "violam a restrição de escopo nem a proibição de inventar exercícios, e seus caracteres NÃO contam "
+        "para o limite de extensão do bloco. Nunca use neles conceito, nome ou exemplo ausente do trecho.\n"
         "4. **Eixo de Compreensão:**\n"
         "   - Se **Sequencial**: Trilha linear, passo a passo, progresso lógico.\n"
         "   - Se **Global**: Comece com a 'Visão Panorâmica' (Big Picture) APENAS no primeiro bloco. Mostre como o conceito se conecta ao todo.\n\n"
@@ -172,13 +258,21 @@ def adaptar_material(dimensoes: dict, assunto: str, texto: str) -> str:
         "## Requisitos de Profundidade (ESCOPO ESTRITO: APENAS O QUE ESTÁ NESTE BLOCO)\n"
         "- A profundidade da adaptação deve ser PROPORCIONAL ao que está realmente presente no texto "
         "original deste bloco — não é permitido expandir com tópicos, definições, exemplos ou exercícios "
-        "que não estejam no texto original fornecido.\n"
+        "que não estejam no texto original fornecido. (As únicas exceções são os blocos obrigatórios do "
+        "perfil — [SUGESTAO_IMAGEM], [TENTE_AGORA] ou [PARE_E_REFLITA] —, que trabalham sobre o conteúdo "
+        "já presente e por isso não contam como expansão.)\n"
         "- Se o bloco for curto ou tratar de poucos conceitos, a resposta deve ser igualmente concisa. "
         "Gerar conteúdo de 'preenchimento' sobre assuntos não pedidos desperdiça tokens e tempo de "
         "geração — isso é PROIBIDO.\n"
-        "- **SEÇÃO DE EXERCÍCIOS:** inclua apenas se este for o último bloco E o material original já "
-        "contiver exercícios/questões — nesse caso, adapte-os ao perfil do aluno. NÃO invente exercícios "
-        "do zero sobre tópicos que não constam no material.\n\n"
+        "- **EXERCÍCIOS DO PROFESSOR:** se o trecho contiver exercícios/questões, adapte-os ao perfil do "
+        "aluno **na mesma posição em que aparecem no original** — em qualquer bloco, não apenas no último. "
+        "NÃO invente exercícios do zero sobre tópicos que não constam no material.\n"
+        "- **ORDEM DO ORIGINAL:** preserve a ordem das seções e subseções do material do professor. "
+        "Nunca mova uma seção (nem a de exercícios) para antes ou depois de outra.\n"
+        "- **LIMITE DE EXTENSÃO:** cada bloco informa um teto de caracteres para a resposta. Esse teto é "
+        "obrigatório. Se o conteúdo não couber com folga, prefira explicar bem o que está no trecho a "
+        "cobrir tudo superficialmente — mas NUNCA ultrapasse o teto e NUNCA corte a resposta no meio de "
+        "uma frase ou de uma tabela: planeje a extensão desde o início para fechar o texto dentro do limite.\n\n"
         "## REGRA DE OURO — APENAS RESPOSTA FINAL (PROIBIDO EXPOR RACIOCÍNIO)\n"
         "- Você pode pensar internamente quanto precisar, mas a resposta que você DEVOLVE deve conter **apenas o "
         "texto final, já revisado e polido** — como se tivesse sido escrito de primeira, sem erros.\n"
@@ -251,11 +345,46 @@ def adaptar_material(dimensoes: dict, assunto: str, texto: str) -> str:
         inicio_bloco = time.time()
         print(f"\n[{i+1}/{len(blocos)}] Processando bloco {i+1} de {len(blocos)} ({len(bloco)} caracteres)...")
         
+        limite_do_bloco = int(len(bloco) * fator_expansao_maximo)
+
+        # Repetido a cada bloco de propósito: a regra do perfil Visual fica no
+        # fim do prompt (posição de maior adesão) e concorre com as proibições
+        # de expandir o material, que antes a suprimiam na prática.
+        instrucao_visual_do_bloco = (
+            "PERFIL VISUAL — OBRIGATÓRIO: insira de 1 a 3 blocos "
+            "[SUGESTAO_IMAGEM: <prompt em inglês>] neste bloco, em linha própria, nos pontos "
+            "onde um diagrama/esquema do que JÁ ESTÁ no texto ajudaria. Eles não contam para o "
+            "limite de caracteres acima e não violam a restrição de escopo.\n"
+            if dimensoes.get("entrada") == "Visual" else ""
+        )
+
+        # Mesmo motivo do lembrete Visual: sem ele, a proibição de inventar
+        # exercícios vencia e o material saía sem nenhuma atividade do perfil.
+        if dimensoes.get("processamento") == "Ativo":
+            instrucao_processamento_do_bloco = (
+                "PERFIL ATIVO — OBRIGATÓRIO: após cada subtópico principal, insira em linha própria "
+                "[TENTE_AGORA: <tarefa curta sobre o que acabou de ser visto, sem a resposta>] "
+                "(mínimo 2 nesta resposta). PROIBIDO usar [PARE_E_REFLITA]. Esses blocos não contam "
+                "para o limite de caracteres e não violam a restrição de escopo.\n"
+            )
+        else:
+            instrucao_processamento_do_bloco = (
+                "PERFIL REFLEXIVO — OBRIGATÓRIO: após cada subtópico principal, insira em linha própria "
+                "[PARE_E_REFLITA: <pergunta aberta sobre o que acabou de ser visto, sem a resposta>] "
+                "(mínimo 2 nesta resposta). PROIBIDO usar [TENTE_AGORA]. Esses blocos não contam "
+                "para o limite de caracteres e não violam a restrição de escopo.\n"
+            )
+
         contexto_bloco = (
             f"ESTE É O BLOCO {i+1} DE {len(blocos)}.\n"
             "FOCO: Adapte o texto abaixo com profundidade, ignorando o que não estiver nele, mas mantendo a coesão com o sumário.\n"
+            f"LIMITE DE EXTENSÃO: no máximo {limite_do_bloco} caracteres nesta resposta "
+            f"(o trecho original tem {len(bloco)}). Feche o texto dentro do limite.\n"
+            f"{instrucao_visual_do_bloco}"
+            f"{instrucao_processamento_do_bloco}"
             f"{'ADICIONE A VISÃO PANORÂMICA GLOBAL AQUI.' if i == 0 and dimensoes.get('compreensao') == 'Global' else ''}\n"
-            f"{'SE E SOMENTE SE O TEXTO ORIGINAL ABAIXO JÁ CONTIVER EXERCÍCIOS/QUESTÕES, ADAPTE-OS AO FINAL (NÃO invente exercícios novos sobre tópicos fora deste bloco).' if i == len(blocos)-1 else ''}\n\n"
+            "SE O TEXTO ORIGINAL ABAIXO CONTIVER EXERCÍCIOS/QUESTÕES DO PROFESSOR, ADAPTE-OS NA MESMA "
+            "POSIÇÃO EM QUE APARECEM (não os mova para o final). NÃO invente exercícios novos.\n\n"
             f"TEXTO ORIGINAL PARA ADAPTAR:\n{bloco}"
         )
 

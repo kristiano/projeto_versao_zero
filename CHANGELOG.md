@@ -2,6 +2,95 @@
 
 Registro das alterações feitas no projeto, mais recentes primeiro.
 
+## 2026-12-04
+
+### Adicionado — identidade visual institucional (capa + estilo)
+
+Portada do trabalho de [Juliana Costa](https://github.com/JulianaCosta01/api-personalizacao-inteligente), onde foi escrita para o WeasyPrint. Decisão: adotar o visual dela **mantendo nossa saída em HTML** impresso pelo navegador, para não reintroduzir a dependência de Pango/Cairo.
+
+- **`modulos/pdf/gerador_html.py`** — capa A4 com logo da UFMA (embutida como data URI), identificação do CCIA e ilustração SVG inline; paleta institucional (vinho `#6B1230`, dourado `#E8B22E`, turquesa `#1E8F8A`, creme `#F5F1EA`); títulos com filete/barra dourada, texto justificado com hifenização, tabelas com cabeçalho creme e `thead` repetido, blocos de código com barra turquesa, figuras com legenda em itálico.
+- **`modulos/pdf/gerador_html.py`** — extração automática de título e subtítulo da capa a partir do Markdown (primeiro `#` e primeiro parágrafo de texto corrido), com corpo do título ajustado ao comprimento e à maior palavra. Lógica portada integralmente, incluindo o tratamento de blocos de código, tabelas e marcação a ignorar.
+- **`modulos/pdf/assets/ufma_logo.png`** (novo) — logo usada na capa, validada por assinatura PNG e limite de tamanho antes de ser embutida.
+- O perfil ILS e a data de geração, que antes ficavam numa caixa azul no topo do conteúdo, passaram para o rodapé da capa, na linguagem visual nova.
+
+### Adaptações necessárias para a impressão pelo navegador
+
+O original depende de recursos de *Paged Media* do WeasyPrint que os navegadores não implementam:
+
+- **Numeração de páginas** (`@bottom-center` com `counter(page)`) — **não portada**: nenhum navegador suporta margin boxes. O diálogo de impressão do próprio navegador oferece cabeçalho/rodapé com número de página.
+- **Fundo da capa** (`background` em `@page`) — navegadores não pintam fundo de `@page`; o fundo creme passou para o próprio bloco da capa.
+- **Sangria da capa** — primeira tentativa usou margens negativas para compensar a margem da `@page`. **Falhou**: o Chrome mantém o bloco dentro da área de conteúdo, e a capa saiu emoldurada de branco. Pior, a capa de 210 mm transbordava a área de 166 mm e disparava o *shrink-to-fit* do Chrome, **encolhendo o documento inteiro em ~12%** (h2 saía a 13,26 pt em vez de 15 pt; corpo a 9,28 pt em vez de 10,5 pt). Resolvido com uma **`@page` nomeada de margem zero** (`@page capa` + `page: capa`), suportada no Chrome 110+.
+
+### Verificação
+
+PDF real gerado via Chrome headless a partir do material extraído do `disciplina.pdf`:
+
+| Verificação | Resultado |
+|---|---|
+| Tamanho da página | 595 × 842 pt (A4) |
+| Capa | página 1, sangrando até a borda |
+| Conteúdo | começa na página 2, sem página em branco |
+| Margens do conteúdo | 22 mm laterais, 25 mm topo |
+| Escala do texto | h2 15,00 pt / corpo 10,50 pt / tabela 9,49 pt — exatamente o CSS, sem *shrink-to-fit* |
+
+### Corrigido
+
+- Bug introduzido na própria portabilidade: ao remover o prefixo `.capa` dos seletores, `.capa p { margin: 0 }` (especificidade 0,1,1) passou a vencer `.capa-titulo` (0,1,0) e zerava o espaçamento do título e do subtítulo. Restaurados os seletores `.capa .capa-titulo` e `.capa .capa-subtitulo` do original.
+
+## 2026-11-10 (2)
+
+Correções identificadas ao rodar o pipeline de ponta a ponta com o material real.
+
+### Corrigido — IA burlava a regra de fidelidade via "ressalva"
+
+A regra proibia *corrigir* o professor, mas a IA encontrou uma brecha: reproduzia o dado original **e acrescentava uma ressalva** apontando o suposto erro. Como isso vinha em português fluente, sem nenhuma palavra-gatilho, o `detectar_vazamento_raciocinio` não pegava. Exemplos reais encontrados: *"Mas a tabela original indica que essa proposição é verdadeira. Isso é inconsistente com a regra da conjunção"* e *"o texto original a classifica como 'não uma proposição'"*.
+
+- **`modulos/llm/rewrite.py`** — duas regras novas no prompt: (a) proibição explícita de notas, ressalvas, observações ou alertas sobre supostas inconsistências, com exemplos das formulações proibidas; (b) o aluno não deve sequer perceber que existe um "texto original" por trás — a IA nunca se refere à fonte como terceira entidade nem menciona o processo de adaptação.
+- **`modulos/llm/rewrite.py`** — 8 padrões novos em `PADROES_VAZAMENTO_RACIOCINIO` para detectar meta-comentário sobre a fonte. Os padrões capturam a **forma** do comentário, nunca o assunto, para servir a qualquer disciplina. Validados com 9 casos reais extraídos do material (todos detectados) e 11 trechos legítimos de Lógica, Química, História e Direito (nenhum falso positivo): "reação original de Fischer", "documento original do Tratado de Tordesilhas" e "Tautologia/Contradição" passam limpos.
+
+### Corrigido — tabelas com parágrafos longos dentro das células
+
+A IA colocava blocos de `**Análise:**` com centenas de caracteres dentro de células, gerando linhas altíssimas com as colunas vizinhas vazias — ilegível na tela e pior na impressão.
+
+- **`modulos/llm/rewrite.py`** — nova seção "USO DE TABELAS" no prompt (genérica, sem citar disciplina): tabelas apenas para dados curtos e comparáveis, proibição de parágrafos/análises dentro de células (a explicação vai em parágrafos abaixo da tabela) e limite de colunas compatível com a largura de uma página A4.
+
+### Removido — barra e botão de impressão da página HTML
+
+- **`modulos/pdf/gerador_html.py`** — removidos a barra de instruções, o botão "Imprimir / Salvar PDF", o JavaScript de `window.print()` e o CSS correspondente. A impressão é nativa do navegador (`Ctrl+P` / `⌘+P`), então a UI era redundante. As regras `@media print` foram mantidas — são invisíveis e são justamente o que faz a impressão nativa produzir um PDF bem paginado.
+
+### Resultado da validação de ponta a ponta
+
+Execução completa com o `disciplina.pdf` real (37.531 caracteres, 5 blocos, perfil Sequencial/Sensorial/Verbal/Ativo):
+
+| Verificação | Antes | Depois |
+|---|---|---|
+| Meta-comentário sobre a fonte | 3 ocorrências | **0** |
+| Células de tabela com +200 chars | várias com 400+ | **2 (máx. 296)** |
+| Erros de adaptação | 0 | 0 |
+| LaTeX residual | 0 | 0 |
+| Tags de imagem (perfil Verbal) | 0 | 0 |
+
+## 2026-11-10
+
+### Alterado — saída passa de PDF gerado no servidor para página HTML impressa pelo aluno
+
+Em vez de o sistema renderizar o PDF, ele agora gera uma página HTML pronta para impressão; o próprio aluno salva em PDF pelo navegador (`Ctrl+P` / `⌘+P` → "Salvar como PDF").
+
+- **`modulos/pdf/gerador_html.py`** (novo) — substitui o `gerador_pdf.py`. Gera uma página **autocontida** (CSS e JS embutidos, sem nenhuma dependência externa/CDN), que pode ser aberta offline, enviada por e-mail ou copiada para qualquer dispositivo. Inclui:
+  - Barra de instruções com botão "Imprimir / Salvar PDF", **oculta na impressão** via `@media print`.
+  - Regras de impressão: página A4 com margens de 2 cm, preservação das cores de fundo (`print-color-adjust: exact`), e controle de quebra de página (títulos não ficam órfãos no fim da página; tabelas, blocos de código e citações não são partidos ao meio).
+  - Abertura automática no navegador ao final da execução (com fallback silencioso em ambientes sem interface gráfica).
+  - Escape de HTML nos campos de cabeçalho (título e perfil do aluno).
+- **`modulos/pdf/gerador_pdf.py`** (removido) — junto com ele saíram a supressão manual de warnings do GLib (redirecionamento do file descriptor 2 para `/dev/null`) e o tratamento de erro específico do Pango.
+- **`main.py`** — removido o hack de `DYLD_FALLBACK_LIBRARY_PATH` + `os.execv`, que reiniciava o próprio processo no macOS só para o WeasyPrint encontrar a `libpango`. O `import sys` também deixou de ser necessário.
+- **`requirements.txt`** — removido `weasyprint`.
+
+**Ganho principal:** o projeto deixa de ter dependências de sistema. Antes exigia Pango e Cairo instalados via Homebrew (macOS) ou `apt-get` (Linux/Colab) — a maior fonte de atrito de instalação. Agora são apenas bibliotecas Python puras.
+
+### Corrigido
+
+- **`README.md`** — a lista de modelos no fallback ainda citava `gemini-2.5-pro` e `gemini-2.0-flash`, descontinuados pela Google; atualizada para refletir o código (`gemini-2.5-flash` → `gemini-3.8-flash` → `gemini-3.1-flash-lite`).
+
 ## 2026-10-01 (3)
 
 Objetivo: garantir que o sistema adapte **qualquer material inserido**, de qualquer disciplina, de forma robusta.

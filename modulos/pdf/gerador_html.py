@@ -169,10 +169,20 @@ def _tamanho_do_titulo(titulo: str) -> float:
 
 
 def _dados_da_capa(conteudo_markdown: str, assunto: str):
+    """
+    Título e subtítulo da capa.
+
+    O 'assunto' (nome da disciplina, vindo do main.py) tem PRIORIDADE sobre o
+    primeiro título do material adaptado: o H1 do texto gerado é o nome da
+    primeira seção, não o da disciplina — e muitos materiais nem têm H1, o que
+    antes fazia a capa cair no rótulo genérico. O primeiro título do material
+    continua servindo de fallback e de âncora para localizar o subtítulo.
+    """
     linhas = conteudo_markdown.splitlines()
     titulo, posicao = _extrair_titulo(linhas)
     subtitulo = _extrair_subtitulo(linhas, posicao + 1)
-    return titulo or assunto or TITULO_PADRAO, subtitulo
+    nome_da_disciplina = _truncar(_texto_simples(assunto or ""), TAMANHO_MAXIMO_DO_TITULO)
+    return nome_da_disciplina or titulo or TITULO_PADRAO, subtitulo
 
 
 def _logo_ufma_data_uri():
@@ -332,17 +342,6 @@ body { margin: 0; overflow-wrap: break-word; background: #fff; }
   margin-top: 8mm; font-size: 11pt; line-height: 1.5; overflow-wrap: anywhere;
 }
 
-/* Perfil ILS e data: metadados da personalização, discretos no rodapé da capa. */
-.capa-perfil {
-  position: absolute; left: 22mm; bottom: 20mm; width: 110mm;
-  font-size: 8.5pt; line-height: 1.6; color: $rodape;
-}
-.capa-perfil .rotulo {
-  display: block; font-weight: bold; letter-spacing: 1.2pt; color: $vinho;
-  margin-bottom: 1.5mm;
-}
-.capa-perfil .valor { color: $turquesa_texto; font-weight: bold; }
-
 /* ===== Conteúdo ===== */
 h1, h2, h3, h4 {
   color: $vinho;
@@ -371,6 +370,30 @@ blockquote {
   break-inside: avoid;
 }
 blockquote p:last-child { margin-bottom: 0; }
+
+/* Blocos de atividade da dimensão Processamento (Felder-Silverman).
+   A classe é o que permite contar os blocos e comparar perfis no HTML. */
+.bloco-atividade {
+  margin: 12pt 0;
+  padding: 8pt 14pt 9pt;
+  border: 0.75pt solid $linha;
+  border-left-width: 4pt;
+  border-radius: 2pt;
+  background: #fff;
+  break-inside: avoid;
+}
+.bloco-atividade p { margin: 0; }
+.bloco-atividade-rotulo {
+  font-size: 8pt;
+  font-weight: 700;
+  letter-spacing: 1.2pt;
+  text-transform: uppercase;
+  margin-bottom: 3pt !important;
+}
+.bloco-tente-agora { border-left-color: $turquesa; }
+.bloco-tente-agora .bloco-atividade-rotulo { color: $turquesa_texto; }
+.bloco-pare-e-reflita { border-left-color: $vinho; background: $creme; }
+.bloco-pare-e-reflita .bloco-atividade-rotulo { color: $vinho; }
 
 table { width: 100%; border-collapse: collapse; margin: 10pt 0 12pt; font-size: 9.5pt; }
 thead { display: table-header-group; }
@@ -449,8 +472,14 @@ hr { border: 0; border-top: 1pt solid $dourado; margin: 14pt 0; }
 )
 
 
-def _renderizar_capa(titulo: str, subtitulo, perfil_texto: str, agora: str) -> str:
-    """Monta a capa. Título e subtítulo vêm de conteúdo gerado por modelo: tudo escapado."""
+def _renderizar_capa(titulo: str, subtitulo) -> str:
+    """
+    Monta a capa. Título e subtítulo vêm de conteúdo gerado por modelo: tudo escapado.
+
+    A capa NÃO mostra o perfil de aprendizagem nem a data de geração: o aluno
+    não pode saber para qual estilo o material foi adaptado, senão a avaliação
+    com alunos fica enviesada.
+    """
     bloco_subtitulo = (
         f'<p class="capa-subtitulo">{html.escape(subtitulo)}</p>' if subtitulo else ""
     )
@@ -476,11 +505,6 @@ def _renderizar_capa(titulo: str, subtitulo, perfil_texto: str, agora: str) -> s
         f"{html.escape(titulo)}</p>"
         f"{bloco_subtitulo}"
         "</div>"
-        '<div class="capa-perfil">'
-        '<span class="rotulo">PERFIL DE APRENDIZAGEM</span>'
-        f'<span class="valor">{html.escape(perfil_texto)}</span><br>'
-        f"Gerado em {html.escape(agora)}"
-        "</div>"
         "</section>"
     )
 
@@ -488,7 +512,6 @@ def _renderizar_capa(titulo: str, subtitulo, perfil_texto: str, agora: str) -> s
 def gerar_html(
     material_adaptado: str,
     assunto: str,
-    dimensoes: dict,
     pasta_saida: str = "materiais_gerados",
     abrir_no_navegador: bool = True,
 ) -> str:
@@ -509,14 +532,6 @@ def gerar_html(
         f.write(material_adaptado)
     print(f"Versão bruta do conteúdo da IA salva em Markdown: {caminho_md_adaptado}")
 
-    perfil_texto = " | ".join([
-        dimensoes["compreensao"],
-        dimensoes["percepcao"],
-        dimensoes["entrada"],
-        dimensoes["processamento"],
-    ])
-    agora = datetime.now().strftime("%d/%m/%Y às %H:%M")
-
     titulo, subtitulo = _dados_da_capa(material_adaptado, assunto)
 
     try:
@@ -528,7 +543,7 @@ def gerar_html(
         print(f"Erro ao converter Markdown para HTML: {e}")
         raise
 
-    capa_html = _renderizar_capa(titulo, subtitulo, perfil_texto, agora)
+    capa_html = _renderizar_capa(titulo, subtitulo)
 
     pagina = f"""<!DOCTYPE html>
 <html lang="pt-BR">

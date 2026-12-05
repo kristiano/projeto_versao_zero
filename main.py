@@ -2,10 +2,16 @@
 import os
 
 from modulos.aluno.questionario import aplicar_questionario, mapear_dimensoes, exibir_resultado
-from modulos.pdf.leitor_pdf import converter_pdf_para_md
-from modulos.llm.rewrite import adaptar_material, dividir_em_blocos
+from modulos.pdf.leitor_pdf import converter_pdf_para_md, identificar_disciplina
+from modulos.llm.rewrite import (
+    LIMITE_DO_RECORTE,
+    adaptar_material,
+    dividir_em_blocos,
+    limitar_escopo,
+)
 from modulos.llm.gemini_config import ErroAutenticacaoAPI
 from modulos.llm.image_generator import processar_imagens
+from modulos.llm.blocos_atividade import processar_blocos_de_atividade
 from modulos.pdf.gerador_html import gerar_html
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -13,6 +19,13 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Mínimo de texto extraído para considerar que o PDF é adaptável. Abaixo disso,
 # provavelmente é um PDF só de imagens sem OCR possível, protegido ou corrompido.
 MIN_CARACTERES_UTEIS = 200
+
+# Nome da disciplina impresso na capa do material.
+# O nome da disciplina normalmente NÃO está escrito no PDF (um material de
+# "Lógica de Programação" pode começar direto em "Fundamentos da Lógica"), por
+# isso ele é informado aqui. Deixe "" para o sistema tentar deduzir do próprio
+# material (metadado do PDF, primeiro título ou nome do arquivo).
+NOME_DA_DISCIPLINA = "Lógica de Programação"
 
 
 def localizar_pdf_base() -> str:
@@ -102,8 +115,25 @@ if __name__ == "__main__":
         print("\nTente um PDF com texto selecionável, ou passe o arquivo por um OCR antes.\n")
         raise SystemExit(1)
 
-    total_blocos = len(dividir_em_blocos(texto_assunto))
     print(f"   Conteúdo extraído: {len(texto_assunto)} caracteres")
+
+    # Título da capa: o nome configurado acima tem prioridade; sem ele, deduz
+    # do próprio material.
+    titulo_da_capa = NOME_DA_DISCIPLINA.strip() or identificar_disciplina(
+        CAMINHO_PDF, texto_assunto
+    )
+    print(f"   Disciplina (título da capa): {titulo_da_capa}")
+
+    # Recorte do material. O documento final precisa caber numa sessão de
+    # avaliação com alunos; o corte é feito em fronteira de seção para o
+    # material terminar num ponto coerente. Ajuste LIMITE_DO_RECORTE em
+    # modulos/llm/rewrite.py (0 = adaptar o material completo).
+    texto_assunto, foi_recortado = limitar_escopo(texto_assunto)
+    if foi_recortado:
+        print(f"   Recorte aplicado: {len(texto_assunto)} caracteres serão adaptados "
+              f"(limite de {LIMITE_DO_RECORTE}, cortado em fim de seção).")
+
+    total_blocos = len(dividir_em_blocos(texto_assunto))
     print(f"   Será adaptado em {total_blocos} bloco(s) — cada bloco é uma chamada à IA.")
     if total_blocos > 15:
         print(f"\n   AVISO: material extenso ({total_blocos} blocos). Isso pode levar bastante")
@@ -149,18 +179,37 @@ if __name__ == "__main__":
     print("\nExecutando limpeza de segurança (LaTeX -> Unicode)...")
     material_adaptado = processar_markdown(material_adaptado)
 
+    # Etapa 3.3 - Blocos de atividade da dimensão Processamento
+    # ([TENTE_AGORA] para Ativo, [PARE_E_REFLITA] para Reflexivo) viram blocos
+    # com classe CSS própria; os do polo oposto são removidos.
+    material_adaptado, atividades = processar_blocos_de_atividade(
+        material_adaptado, dimensoes["processamento"]
+    )
+    print(f"\nBlocos '{atividades['rotulo']}' (perfil {atividades['perfil']}): "
+          f"{atividades['gerados']} gerado(s) — mínimo esperado: {atividades['minimo']}.")
+    if atividades["removidos_do_polo_oposto"]:
+        print(f"   {atividades['removidos_do_polo_oposto']} bloco(s) do polo oposto "
+              "removido(s) para não contaminar o perfil.")
+    processamento_incompleto = not atividades["ok"]
+    if processamento_incompleto:
+        print("\n" + "="*60)
+        print("   ⚠ ATENÇÃO: ADAPTAÇÃO DO PROCESSAMENTO ABAIXO DO MÍNIMO")
+        print("="*60)
+        print(f"\nO perfil {atividades['perfil']} exige ao menos {atividades['minimo']} blocos "
+              f"'{atividades['rotulo']}', mas a IA gerou {atividades['gerados']}. O material será "
+              "salvo, mas NÃO deve ser usado na avaliação com alunos sem antes ser gerado de novo.\n")
+
     # Etapa 4 - Gerar a página HTML final (o aluno imprime em PDF pelo navegador)
     print("\n" + "="*60)
     print("   ETAPA 4/4: GERAÇÃO DA PÁGINA HTML FINAL")
     print("="*60)
     caminho_html = gerar_html(
         material_adaptado=material_adaptado,
-        assunto=assunto_escolhido,
-        dimensoes=dimensoes,
+        assunto=titulo_da_capa,
     )
 
     print("\n" + "="*60)
-    if adaptacao_incompleta:
+    if adaptacao_incompleta or processamento_incompleto:
         print("   MATERIAL GERADO, MAS COM ADAPTAÇÃO INCOMPLETA (ver aviso acima)")
     else:
         print("   MATERIAL PERSONALIZADO GERADO COM SUCESSO!")
