@@ -16,6 +16,16 @@ SIMBOLOS = {
     r'\leftarrow': '←',
     r'\leftrightarrow': '↔',
     r'\Leftrightarrow': '⇔',
+    r'\Rightarrow': '⇒',
+    r'\Leftarrow': '⇐',
+    r'\top': '⊤',
+    r'\bot': '⊥',
+    r'\int': '∫',
+    r'\sum': '∑',
+    r'\prod': '∏',
+    r'\pm': '±',
+    r'\div': '÷',
+    r'\approx': '≈',
     r'\iff': '↔',
     r'\neg': '¬',
     r'\lnot': '¬',
@@ -55,14 +65,20 @@ SIMBOLOS = {
     r'\ ': ' ',
 }
 
+# Um comando LaTeX termina onde acabam as letras: '\in' não pode casar dentro
+# de '\int', nem '\to' dentro de '\top'. Comandos fora do mapa ficam intactos.
+_PADRAO_COMANDO = re.compile(r'\\(?:[A-Za-z]+|[,;! ])')
+
+# Delimitadores de fórmula pela regra do Pandoc: o '$' de abertura não pode ser
+# seguido de espaço, o de fechamento não pode vir depois de espaço nem antes de
+# um dígito. É o que impede 'R$ 10,00 e R$ 5,00' de ser lido como fórmula.
+_PADRAO_FORMULA_EM_BLOCO = re.compile(r'\$\$([^$]+?)\$\$')
+_PADRAO_FORMULA_EM_LINHA = re.compile(r'(?<![\\$])\$(?![\s$])([^$\n]*?[^\s$\\])\$(?![\d$])')
+
 
 def converter_expressao_latex(expr: str) -> str:
     """Converte uma expressão LaTeX individual em texto Unicode."""
-    resultado = expr
-
-    # Substituir símbolos (ordenar por tamanho descendente para evitar conflitos parciais)
-    for latex, unicode_char in sorted(SIMBOLOS.items(), key=lambda x: -len(x[0])):
-        resultado = resultado.replace(latex, unicode_char)
+    resultado = _PADRAO_COMANDO.sub(lambda m: SIMBOLOS.get(m.group(0), m.group(0)), expr)
 
     # Remover comandos \text{...} mantendo conteúdo
     resultado = re.sub(r'\\text\{([^}]*)\}', r'\1', resultado)
@@ -87,14 +103,10 @@ def processar_markdown(texto: str) -> str:
         expr = match.group(1)
         return converter_expressao_latex(expr)
 
-    # Substituir $$...$$ (display math) PRIMEIRO: se a busca por $...$ rodasse
-    # antes, ela casaria parcialmente dentro dos "$$" (o regex não-guloso
-    # encontra "$X$" a partir do segundo "$" de abertura), deixando um "$"
-    # solto de cada lado e nunca processando o bloco como display math.
-    resultado = re.sub(r'\$\$([^$]+?)\$\$', substituir_expressao, texto)
-
-    # Substituir $...$ (inline math) — não-guloso
-    resultado = re.sub(r'\$([^$]+?)\$', substituir_expressao, resultado)
+    # $$...$$ PRIMEIRO: se a busca por $...$ rodasse antes, casaria dentro dos
+    # "$$" e deixaria um "$" solto de cada lado.
+    resultado = _PADRAO_FORMULA_EM_BLOCO.sub(substituir_expressao, texto)
+    resultado = _PADRAO_FORMULA_EM_LINHA.sub(substituir_expressao, resultado)
 
     return resultado
 
@@ -111,12 +123,12 @@ def main():
         conteudo = f.read()
 
     # Contar ocorrências antes
-    ocorrencias_antes = len(re.findall(r'\$[^$]+?\$', conteudo))
+    ocorrencias_antes = len(_PADRAO_FORMULA_EM_LINHA.findall(conteudo))
 
     conteudo_limpo = processar_markdown(conteudo)
 
     # Contar ocorrências depois
-    ocorrencias_depois = len(re.findall(r'\$[^$]+?\$', conteudo_limpo))
+    ocorrencias_depois = len(_PADRAO_FORMULA_EM_LINHA.findall(conteudo_limpo))
 
     with open(saida, 'w', encoding='utf-8') as f:
         f.write(conteudo_limpo)

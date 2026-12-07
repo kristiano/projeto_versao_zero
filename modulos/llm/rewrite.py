@@ -4,7 +4,17 @@
 
 import time
 import re
-from modulos.llm.gemini_config import criar_modelo, QuotaExceededError, ErroAutenticacaoAPI
+from modulos.llm.gemini_config import (
+    ErroAutenticacaoAPI,
+    QuotaExceededError,
+    criar_modelo,
+    motivo_da_resposta_vazia,
+    texto_da_resposta,
+)
+
+# Marca deixada no lugar de um bloco que a IA não adaptou. main.py procura por
+# ela para avisar que o material ficou incompleto.
+MARCADOR_DE_FALHA = "[ERRO NA ADAPTAÇÃO:"
 
 
 # Padrões que indicam vazamento de raciocínio interno bruto do modelo
@@ -42,13 +52,23 @@ PADROES_VAZAMENTO_RACIOCINIO = [
 
 
 def detectar_vazamento_raciocinio(texto: str) -> list:
-    """Retorna trechos suspeitos de conterem raciocínio interno não filtrado."""
+    """
+    Trechos suspeitos de conterem raciocínio interno não filtrado.
+
+    Cada trecho é a LINHA inteira onde o padrão casou, exatamente como está no
+    texto: a correção substitui o trecho com str.replace, e uma janela de
+    caracteres cortaria um título, uma tag [TENTE_AGORA] ou uma linha de
+    tabela no meio, que a reescrita destruiria. Sem repetição, porque dois
+    padrões podem casar na mesma linha.
+    """
     achados = []
     for padrao in PADROES_VAZAMENTO_RACIOCINIO:
         for m in re.finditer(padrao, texto):
-            inicio = max(0, m.start() - 40)
-            fim = min(len(texto), m.end() + 40)
-            achados.append(texto[inicio:fim].replace("\n", " ").strip())
+            inicio = texto.rfind("\n", 0, m.start()) + 1
+            fim = texto.find("\n", m.end())
+            trecho = texto[inicio:fim if fim != -1 else len(texto)].strip()
+            if trecho not in achados:
+                achados.append(trecho)
     return achados
 
 
@@ -105,11 +125,56 @@ def limitar_escopo(texto: str, limite: int = LIMITE_DO_RECORTE):
     return texto[:corte].rstrip(), True
 
 
+# Início de seção: título markdown ou linha que abre com numeração de seção
+# ("1.3.4 Condicional", "**2.1 Tautologia**"). O extrator de PDF nem sempre
+# marca os títulos do professor como '#', por isso a numeração também conta.
+_PADRAO_INICIO_DE_SECAO = re.compile(
+    r"^(?:#{1,6}[ \t]+\S|[ \t]*\**[ \t]*\d+(?:\.\d+)+\.?\**[ \t]+\S)", re.MULTILINE
+)
+
+# Um corte em início de seção só é aceito se o bloco resultante tiver ao menos
+# esta fração do tamanho máximo; abaixo disso, blocos ficariam pequenos demais
+# e o corte volta a ser por parágrafo.
+_FRACAO_MINIMA_DO_BLOCO = 0.5
+
+
 def dividir_em_blocos(texto: str, tamanho_maximo: int = TAMANHO_BLOCO) -> list:
     """
+    Divide o texto em blocos de até `tamanho_maximo` caracteres, cortando de
+    preferência no INÍCIO DE UMA SEÇÃO. Cortar no meio de uma seção faz cada
+    bloco adaptar metade dela, e o bloco seguinte reapresenta o assunto
+    ("Continuando o nosso estudo...") — uma costura visível para o aluno.
+
+    Sem início de seção numa posição aceitável, cai no corte por parágrafo.
+    """
+    if not texto.strip():
+        return []
+
+    blocos = []
+    restante = texto
+    while len(restante) > tamanho_maximo:
+        inicios = [
+            m.start() for m in _PADRAO_INICIO_DE_SECAO.finditer(restante)
+            if tamanho_maximo * _FRACAO_MINIMA_DO_BLOCO <= m.start() <= tamanho_maximo
+        ]
+        if inicios:
+            corte = inicios[-1]
+            blocos.append(restante[:corte])
+            restante = restante[corte:]
+        else:
+            primeiro = _dividir_por_paragrafos(restante, tamanho_maximo)[0]
+            blocos.append(primeiro)
+            restante = restante[len(primeiro):]
+    if restante.strip():
+        blocos.append(restante)
+    return [b for b in blocos if b.strip()]
+
+
+def _dividir_por_paragrafos(texto: str, tamanho_maximo: int = TAMANHO_BLOCO) -> list:
+    """
     Divide o texto em blocos de até `tamanho_maximo` caracteres, quebrando
-    preferencialmente em fronteiras de parágrafo (linha em branco) para não
-    cortar frases, listas ou tabelas no meio — o que degradaria a adaptação.
+    em fronteiras de parágrafo (linha em branco) para não cortar frases,
+    listas ou tabelas no meio. Usado quando não há início de seção onde cortar.
 
     Parágrafos maiores que o limite são quebrados por linha e, em último caso,
     por tamanho bruto.
@@ -149,11 +214,69 @@ def dividir_em_blocos(texto: str, tamanho_maximo: int = TAMANHO_BLOCO) -> list:
     return blocos
 
 
+_PADRAO_SEPARADOR_DE_TABELA = re.compile(r"^\|?[\s:|-]*-{3,}[\s:|-]*\|?$")
+_PADRAO_LEITURA_DE_NOTACAO = re.compile(r"\b(?:lid[oa]s?\s+como|lê-se|leia-se)\b", re.IGNORECASE)
+
+
+# Abaixo desta fração de linhas de tabela preservadas, o bloco é sinalizado.
+# Calibrado em 05/12/2026 nos materiais reais: perfis que preservaram todas as
+# tabelas ficaram entre 88% e 96% (a IA reformata cabeçalhos e corrige
+# artefatos da extração); o perfil que trocou tabelas por prosa ficou em 56%.
+FRACAO_MINIMA_DE_LINHAS_DE_TABELA = 0.7
+
+
+def contar_tabelas(texto: str):
+    """
+    (quantidade de tabelas, linhas de tabela sem os separadores '---') —
+    vale para qualquer disciplina. Conta linhas em vez de tabelas porque o
+    extrator de PDF às vezes parte uma tabela em duas na quebra de página, e
+    a IA, corretamente, junta de novo.
+    """
+    tabelas, linhas, dentro = 0, 0, False
+    for linha in texto.splitlines():
+        if linha.strip().startswith("|"):
+            if not dentro:
+                tabelas += 1
+                dentro = True
+            if not _PADRAO_SEPARADOR_DE_TABELA.match(linha.strip()):
+                linhas += 1
+        else:
+            dentro = False
+    return tabelas, linhas
+
+
+def verificar_fidelidade_do_bloco(original: str, adaptado: str) -> list:
+    """
+    Compara o trecho do professor com a resposta da IA e devolve avisos sobre
+    perdas que não podem chegar ao aluno em silêncio:
+      - tabelas do original trocadas por prosa ou omitidas (menos de
+        FRACAO_MINIMA_DE_LINHAS_DE_TABELA das linhas de tabela preservadas);
+      - 'pronúncia' de notação ('lido como', 'lê-se') que o original não traz.
+
+    Não pega a perda de uma linha isolada: reformatar um cabeçalho é legítimo
+    e indistinguível disso por contagem. O alvo é a conversão em massa.
+    """
+    avisos = []
+    _, linhas_original = contar_tabelas(original)
+    _, linhas_adaptado = contar_tabelas(adaptado)
+    if linhas_original and linhas_adaptado < linhas_original * FRACAO_MINIMA_DE_LINHAS_DE_TABELA:
+        avisos.append(f"tabelas do professor trocadas por texto ou omitidas "
+                      f"({linhas_adaptado} de {linhas_original} linhas de tabela preservadas)")
+
+    leituras_novas = (len(_PADRAO_LEITURA_DE_NOTACAO.findall(adaptado))
+                      - len(_PADRAO_LEITURA_DE_NOTACAO.findall(original)))
+    if leituras_novas > 0:
+        exemplo = _PADRAO_LEITURA_DE_NOTACAO.search(adaptado)
+        trecho = " ".join(adaptado[max(0, exemplo.start() - 30):exemplo.end() + 30].split())
+        avisos.append(f"{leituras_novas} leitura(s) de notação inventada(s), ex.: '...{trecho}...'")
+    return avisos
+
+
 def adaptar_material(
     dimensoes: dict,
-    assunto: str,
     texto: str,
     fator_expansao_maximo: float = FATOR_DE_EXPANSAO_MAXIMO,
+    avisos_de_fidelidade: list = None,
 ) -> str:
     """
     Adapta o material didático ao perfil de aprendizagem do aluno.
@@ -161,11 +284,12 @@ def adaptar_material(
 
     Parâmetros:
     dimensoes: dicionário com as 4 dimensões do Felder-Silverman
-    assunto  : nome do capítulo/assunto escolhido pelo aluno
     texto    : conteúdo extraído do PDF
     fator_expansao_maximo: teto de expansão da resposta de cada bloco em relação
                            ao trecho original, para tornar o tamanho final (e o
                            número de páginas) previsível
+    avisos_de_fidelidade: lista que recebe os avisos de perda de dados do
+                          professor detectados em cada bloco
 
     Retorna:
     material_adaptado: string com o material personalizado
@@ -200,7 +324,8 @@ def adaptar_material(
         "## Instruções de Adaptação (Diretrizes Teóricas)\n"
         "1. **Eixo de Percepção:**\n"
         "   - Se **Sensorial**: Foque em aplicações práticas, exemplos do cotidiano, dados concretos e fatos observáveis. Evite teorias puras sem conexão com a realidade imediata.\n"
-        "   - Se **Intuitivo**: Priorize a teoria subjacente, as conexões conceituais, modelos abstratos e a busca por padrões ou inovações.\n"
+        "   - Se **Intuitivo**: Priorize a teoria subjacente, as conexões conceituais, modelos abstratos e a busca por padrões ou inovações. "
+        "A abstração vem como ACRÉSCIMO de explicação: nunca remova nem converta em prosa as tabelas e os dados do professor.\n"
         "2. **Eixo de Entrada:**\n"
         + (
             "   - O aluno é **Visual**: é **OBRIGATÓRIO** inserir sugestões de imagem neste bloco. "
@@ -250,6 +375,11 @@ def adaptar_material(
         "notação técnica — de qualquer área (matemática, lógica, química, física, estatística, direito, "
         "etc.) — sem antes explicá-la em português claro. O aluno deve conseguir ler o material como um "
         "livro de narrativa, entendendo o conteúdo mesmo que ignore completamente os símbolos.\n"
+        "   - Ao dizer em palavras o que uma expressão significa, **preserve o agrupamento**: o que está entre "
+        "parênteses continua agrupado na frase (ex.: a negação de '(A e B)' é 'não é verdade que A e B', "
+        "nunca 'não A e B', que significaria outra coisa).\n"
+        "   - **NÃO invente uma 'pronúncia' da notação** ('lido como ...', 'lê-se ...') que o material não traga. "
+        "Se o professor deu uma leitura, use a dele; se não deu, explique o significado em frase completa.\n"
         "2. **TRADUÇÃO DE EXPRESSÕES FORMAIS:** Transforme listas de itens formais (premissas, equações, "
         "reações, passos de demonstração, artigos de norma) em frases fluidas que digam em palavras o que "
         "a expressão afirma, mantendo a expressão original ao lado como apoio visual.\n"
@@ -289,6 +419,10 @@ def adaptar_material(
         "substitua exemplos do material por sua própria conta — isso descaracteriza o material do professor e "
         "dificulta o rastreio de erros na fonte original. Apenas apresente o conteúdo original com clareza "
         "didática, sem alterar seu conteúdo factual.\n"
+        "- **TABELAS DO PROFESSOR SÃO DADOS:** toda tabela do trecho original deve aparecer na resposta, em "
+        "formato de tabela, com TODAS as linhas e TODOS os valores. Nenhum perfil de aluno autoriza trocar "
+        "uma tabela por texto corrido, resumi-la ou omiti-la. Você pode acrescentar explicação antes ou "
+        "depois dela. Nunca escreva 'como mostra a tabela' sem que a tabela esteja ali.\n"
         "- **PROIBIDO COMENTAR O MATERIAL, NEM EM FORMA DE RESSALVA:** não basta não corrigir — você também "
         "NÃO pode adicionar notas, ressalvas, observações, alertas ou comentários sugerindo que algo no "
         "material parece inconsistente, incorreto, estranho, contraditório ou diferente do esperado. "
@@ -375,6 +509,15 @@ def adaptar_material(
                 "para o limite de caracteres e não violam a restrição de escopo.\n"
             )
 
+        # Dados que a resposta precisa preservar, contados no trecho original
+        # (genérico: vale para qualquer tabela, de qualquer disciplina).
+        tabelas_do_bloco, linhas_do_bloco = contar_tabelas(bloco)
+        instrucao_tabelas_do_bloco = (
+            f"ESTE TRECHO TEM {tabelas_do_bloco} TABELA(S), COM {linhas_do_bloco} LINHA(S) NO TOTAL: "
+            "todas devem aparecer na resposta, em formato de tabela, com todos os valores.\n"
+            if tabelas_do_bloco else ""
+        )
+
         contexto_bloco = (
             f"ESTE É O BLOCO {i+1} DE {len(blocos)}.\n"
             "FOCO: Adapte o texto abaixo com profundidade, ignorando o que não estiver nele, mas mantendo a coesão com o sumário.\n"
@@ -382,6 +525,7 @@ def adaptar_material(
             f"(o trecho original tem {len(bloco)}). Feche o texto dentro do limite.\n"
             f"{instrucao_visual_do_bloco}"
             f"{instrucao_processamento_do_bloco}"
+            f"{instrucao_tabelas_do_bloco}"
             f"{'ADICIONE A VISÃO PANORÂMICA GLOBAL AQUI.' if i == 0 and dimensoes.get('compreensao') == 'Global' else ''}\n"
             "SE O TEXTO ORIGINAL ABAIXO CONTIVER EXERCÍCIOS/QUESTÕES DO PROFESSOR, ADAPTE-OS NA MESMA "
             "POSIÇÃO EM QUE APARECEM (não os mova para o final). NÃO invente exercícios novos.\n\n"
@@ -390,18 +534,22 @@ def adaptar_material(
 
         try:
             response = model.generate_content(contexto_bloco)
-            # Verificação de segurança: se a resposta não tem texto, tenta capturar o motivo
-            if not response.candidates or not response.candidates[0].content.parts:
-                 print(f"Aviso: Bloco {i+1} retornou resposta vazia. Finish Reason: {response.candidates[0].finish_reason}")
-                 material_total.append(f"\n[AVISO: O conteúdo deste bloco não pôde ser adaptado pela IA (Bloqueio ou Resposta Vazia)]\n\n{bloco}")
+            texto_bloco_gerado = texto_da_resposta(response)
+            if texto_bloco_gerado is None:
+                # Resposta vazia ou bloqueada: o trecho do professor entra sem
+                # adaptação, marcado, para o main.py avisar que ficou incompleto.
+                motivo = motivo_da_resposta_vazia(response)
+                print(f"[!] Bloco {i+1} voltou sem texto ({motivo}).")
+                material_total.append(
+                    f"\n{MARCADOR_DE_FALHA} bloco {i+1} não foi adaptado pela IA ({motivo})]\n\n{bloco}"
+                )
             else:
-                texto_bloco_gerado = response.text
                 vazamentos = detectar_vazamento_raciocinio(texto_bloco_gerado)
 
                 if vazamentos:
                     print(f"[!] Bloco {i+1}: detectado possível vazamento de raciocínio interno "
-                          f"({len(vazamentos)} ocorrência(s)): {vazamentos[0]!r}")
-                    print(f"    -> Corrigindo apenas o(s) trecho(s) afetado(s) (sem regenerar o bloco inteiro)...")
+                          f"({len(vazamentos)} ocorrência(s)): {' '.join(vazamentos[0].split())!r}")
+                    print("    -> Corrigindo apenas o(s) trecho(s) afetado(s) (sem regenerar o bloco inteiro)...")
 
                     texto_corrigido = texto_bloco_gerado
                     falha_em_algum_trecho = False
@@ -415,47 +563,51 @@ def adaptar_material(
                             f"TRECHO A CORRIGIR:\n{trecho_suspeito}"
                         )
                         try:
-                            resposta_correcao = model.generate_content(prompt_correcao)
-                            if resposta_correcao.candidates and resposta_correcao.candidates[0].content.parts:
-                                substituto = resposta_correcao.text.strip()
-                                if substituto and not detectar_vazamento_raciocinio(substituto):
-                                    texto_corrigido = texto_corrigido.replace(trecho_suspeito, substituto, 1)
-                                else:
-                                    falha_em_algum_trecho = True
+                            substituto = texto_da_resposta(model.generate_content(prompt_correcao))
+                            if (substituto and trecho_suspeito in texto_corrigido
+                                    and not detectar_vazamento_raciocinio(substituto)):
+                                texto_corrigido = texto_corrigido.replace(
+                                    trecho_suspeito, substituto.strip(), 1)
                             else:
                                 falha_em_algum_trecho = True
+                        except ErroAutenticacaoAPI:
+                            raise
                         except Exception as e:
                             print(f"    -> Falha ao corrigir trecho isolado: {e}.")
                             falha_em_algum_trecho = True
 
                     if not falha_em_algum_trecho and not detectar_vazamento_raciocinio(texto_corrigido):
                         texto_bloco_gerado = texto_corrigido
-                        print(f"    -> Trecho(s) corrigido(s) com sucesso, sem regenerar o bloco inteiro.")
+                        print("    -> Trecho(s) corrigido(s) com sucesso, sem regenerar o bloco inteiro.")
                     else:
-                        print(f"    -> Não foi possível limpar totalmente; mantendo a versão original "
-                              f"(revise manualmente este trecho).")
+                        print("    -> Não foi possível limpar totalmente; mantendo a versão original "
+                              "(revise manualmente este trecho).")
+
+                for aviso in verificar_fidelidade_do_bloco(bloco, texto_bloco_gerado):
+                    print(f"[!] Bloco {i+1}: {aviso}")
+                    if avisos_de_fidelidade is not None:
+                        avisos_de_fidelidade.append(f"bloco {i+1}: {aviso}")
 
                 material_total.append(texto_bloco_gerado)
                 print(f"[{i+1}/{len(blocos)}] Bloco {i+1} concluído em {(time.time() - inicio_bloco):.1f}s.")
 
-            if len(blocos) > 1:
-                time.sleep(2) # Aumentado para 2s para evitar exaustão de cota
+            if i < len(blocos) - 1:
+                time.sleep(2)  # folga entre chamadas para não estourar o limite por minuto
         except QuotaExceededError as e:
             # Todos os provedores configurados falharam: os blocos restantes falhariam
             # da mesma forma, então paramos aqui em vez de desperdiçar tempo.
             print(f"[{i+1}/{len(blocos)}] Erro ao processar bloco {i+1}: {e}")
-            material_total.append(f"\n[ERRO NA ADAPTAÇÃO: {e}]\n")
+            material_total.append(f"\n{MARCADOR_DE_FALHA} {e}]\n")
             print(f"Interrompendo o processamento: todos os provedores falharam, "
                   f"os {len(blocos) - i - 1} bloco(s) restante(s) não serão tentados.")
             break
         except ErroAutenticacaoAPI:
-            # Erro de autenticação persistiu em todos os provedores configurados.
-            # Diferente da cota, aqui não faz sentido gerar um PDF parcial: o problema é
-            # a própria credencial, então propagamos para main.py abortar o programa.
+            # Diferente da cota, aqui não faz sentido gerar um material parcial: o
+            # problema é a própria credencial, então main.py aborta o programa.
             raise
         except Exception as e:
             print(f"[{i+1}/{len(blocos)}] Erro ao processar bloco {i+1}: {e}")
-            material_total.append(f"\n[ERRO NA ADAPTAÇÃO: {e}]\n")
+            material_total.append(f"\n{MARCADOR_DE_FALHA} {e}]\n")
 
     material_adaptado = "\n\n".join(material_total)
 

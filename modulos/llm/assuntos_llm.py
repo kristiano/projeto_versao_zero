@@ -1,17 +1,17 @@
+# assuntos_llm.py
+# Seleção de assunto pelo aluno com apoio da IA. NÃO é usado na versão atual
+# (o material é adaptado por inteiro); fica guardado para a v2.
+
 import os
 import json
 from typing import List, Dict, Tuple, Optional
-from modulos.llm.gemini_config import criar_modelo
+from modulos.llm.gemini_config import criar_modelo, texto_da_resposta
 
 def _extrair_amostras_md(
     caminho_md: str,
     max_chars: int = 15000,
 ) -> str:
-    """
-    Extrai uma amostra textual do arquivo markdown para a LLM:
-    - remove tags de imagens gigantes em Base64 para não poluir a amostra
-    - pega os primeiros caracteres (limitado por max_chars)
-    """
+    """Primeiros `max_chars` caracteres do markdown, como amostra para a LLM."""
     if not os.path.exists(caminho_md):
         return ""
         
@@ -60,7 +60,7 @@ def _sugerir_assuntos_com_llm(
 
     model = criar_modelo(system_instruction=system_msg)
     resposta = model.generate_content(user_msg)
-    raw = (resposta.text or "").strip()
+    raw = (texto_da_resposta(resposta) or "").strip()
 
     # Tratamento para limpar se a LLM botar blocos ```json ... ```
     if raw.startswith("```json"):
@@ -93,7 +93,6 @@ def _sugerir_assuntos_com_llm(
 def _extrair_trecho_por_palavras_chave_md(
     caminho_md: str,
     palavras_chave: List[str],
-    contexto_linhas: int = 50,
 ) -> str:
     """
     Procura blocos de texto no arquivo markdown que contenham pelo menos 
@@ -107,13 +106,9 @@ def _extrair_trecho_por_palavras_chave_md(
         return ""
 
     with open(caminho_md, "r", encoding="utf-8") as f:
-        linhas = f.readlines()
+        blocos = f.read().split("\n\n")
 
     trechos_relevantes = []
-    
-    # Vamos dividir o documento em blocos de parágrafos/seções
-    texto_completo = "".join(linhas)
-    blocos = texto_completo.split("\n\n")
 
     for bloco in blocos:
         bloco_lower = bloco.lower()

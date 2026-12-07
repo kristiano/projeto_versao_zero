@@ -32,7 +32,6 @@ COR_TURQUESA_TEXTO = "#17706C"
 COR_CREME = "#F5F1EA"
 COR_GRAFITE = "#2D3036"
 COR_LINHA = "#E3DCCD"
-COR_RODAPE = "#5B616B"
 
 # A fonte DejaVu vem primeiro para manter a métrica do projeto de origem onde
 # ela existir; nas demais máquinas cai no sistema, sem baixar nada da rede.
@@ -426,12 +425,6 @@ pre code { background: none; color: inherit; font-size: inherit; }
 
 img { display: block; max-width: 100%; height: auto; margin: 10pt auto; break-inside: avoid; }
 
-figure.imagem-gerada { margin: 12pt auto; text-align: center; break-inside: avoid; }
-figure.imagem-gerada img { max-width: 105mm; max-height: 85mm; width: auto; margin: 0 auto 4pt; }
-figure.imagem-gerada figcaption {
-  font-size: 8.5pt; line-height: 1.35; font-style: italic; color: $rodape;
-}
-
 hr { border: 0; border-top: 1pt solid $dourado; margin: 14pt 0; }
 
 /* ===== Impressão ===== */
@@ -468,7 +461,6 @@ hr { border: 0; border-top: 1pt solid $dourado; margin: 14pt 0; }
     creme=COR_CREME,
     grafite=COR_GRAFITE,
     linha=COR_LINHA,
-    rodape=COR_RODAPE,
 )
 
 
@@ -509,6 +501,40 @@ def _renderizar_capa(titulo: str, subtitulo) -> str:
     )
 
 
+_PADRAO_ITEM_DE_LISTA = re.compile(r"^[ ]{0,3}(?:[-*+]|\d+\.)[ \t]+\S")
+_PADRAO_CERCA_DE_CODIGO = re.compile(r"^[ ]{0,3}(```|~~~)")
+
+
+def _separar_listas_coladas(conteudo_markdown: str) -> str:
+    """
+    Insere uma linha em branco antes de uma lista colada ao parágrafo anterior.
+
+    O python-markdown só reconhece a lista se houver linha em branco antes
+    dela; sem isso, 'Observe as frases:\n- A\n- B' vira um parágrafo com os
+    hífens visíveis para o aluno. A IA e o extrator de PDF produzem esse
+    padrão com frequência. Não mexe em blocos de código, tabelas nem em itens
+    seguidos (que já fazem parte da mesma lista).
+    """
+    saida = []
+    anterior = ""
+    dentro_de_codigo = False
+    for linha in conteudo_markdown.splitlines():
+        if _PADRAO_CERCA_DE_CODIGO.match(linha):
+            dentro_de_codigo = not dentro_de_codigo
+        elif (
+            not dentro_de_codigo
+            and _PADRAO_ITEM_DE_LISTA.match(linha)
+            and anterior.strip()
+            and not _PADRAO_ITEM_DE_LISTA.match(anterior)
+            and not anterior.lstrip().startswith(("#", ">", "<"))
+            and not anterior.startswith(("    ", "\t"))
+        ):
+            saida.append("")
+        saida.append(linha)
+        anterior = linha
+    return "\n".join(saida)
+
+
 def gerar_html(
     material_adaptado: str,
     assunto: str,
@@ -534,14 +560,10 @@ def gerar_html(
 
     titulo, subtitulo = _dados_da_capa(material_adaptado, assunto)
 
-    try:
-        corpo_html = markdown.markdown(
-            material_adaptado,
-            extensions=["tables", "fenced_code", "sane_lists"],
-        )
-    except Exception as e:
-        print(f"Erro ao converter Markdown para HTML: {e}")
-        raise
+    corpo_html = markdown.markdown(
+        _separar_listas_coladas(material_adaptado),
+        extensions=["tables", "fenced_code", "sane_lists"],
+    )
 
     capa_html = _renderizar_capa(titulo, subtitulo)
 
@@ -571,7 +593,7 @@ def gerar_html(
 
     if abrir_no_navegador:
         try:
-            webbrowser.open(f"file://{caminho_html}")
+            webbrowser.open(Path(caminho_html).as_uri())
             print("A página foi aberta no seu navegador padrão.")
         except Exception as e:
             print(f"(Não foi possível abrir o navegador automaticamente: {e})")

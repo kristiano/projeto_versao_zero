@@ -1,4 +1,4 @@
-google-generativeai
+google-genai
 pymupdf4llm
 markdown
 python-dotenv

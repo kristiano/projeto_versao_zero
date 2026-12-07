@@ -7,7 +7,7 @@ Sistema acadêmico desenvolvido no âmbito do **Mestrado em Ciência da Computa�
 ## 📂 Arquitetura do Projeto
 
 ```text
-projeto_bkb/
+Mestrado-projeto/
 ├── main.py                          # Orquestrador do pipeline completo
 ├── limpar_latex.py                  # Pós-processamento de segurança (LaTeX -> Unicode)
 ├── requirements.txt                 # Dependências Python (sem bibliotecas de sistema)
@@ -16,15 +16,19 @@ projeto_bkb/
 ├── .env                             # API key do Gemini — NÃO versionar
 ├── disciplina.pdf                   # Material base em PDF — fornecido pelo professor
 ├── materiais_gerados/               # Saída: material_<timestamp>.html e .md
+├── testes/
+│   └── verificar_par_minimo.py      # Compara dois materiais que diferem só no Ativo/Reflexivo
 └── modulos/
     ├── aluno/
     │   └── questionario.py          # Questionário ILS e mapeamento de dimensões
     ├── llm/
     │   ├── gemini_config.py         # Conexão com o Gemini, fallback entre modelos e tratamento de erros
-    │   ├── rewrite.py               # Adapta o conteúdo ao perfil do aluno (chunking + validações)
-    │   └── image_generator.py       # Formata sugestões de imagens para o perfil Visual
+    │   ├── rewrite.py               # Adapta o conteúdo ao perfil do aluno (recorte, chunking + validações)
+    │   ├── image_generator.py       # Sugestões de imagem: formata no Visual, remove no Verbal
+    │   ├── blocos_atividade.py      # Blocos "Tente agora" (Ativo) / "Pare e reflita" (Reflexivo)
+    │   └── assuntos_llm.py          # Reservado para a v2 (escolha de assunto) — não usado hoje
     ├── pdf/
-    │   ├── leitor_pdf.py            # Converte PDF → Markdown (pymupdf4llm)
+    │   ├── leitor_pdf.py            # Converte PDF → Markdown (pymupdf4llm) + reparo de espaços nas tabelas
     │   ├── gerador_html.py          # Renderiza Markdown → HTML com capa, pronto para impressão
     │   └── assets/
     │       └── ufma_logo.png        # Logo usada na capa (embutida como data URI)
@@ -49,20 +53,25 @@ O aluno responde ao questionário **ILS**, que mapeia as quatro dimensões de Fe
 | Processamento | Ativo | Reflexivo |
 
 ### 2. Conversão PDF para Markdown (`modulos/pdf/leitor_pdf.py`)
-O PDF do material é processado via `pymupdf4llm`. O conteúdo é extraído de forma estruturada para Markdown, garantindo que tabelas e hierarquias sejam preservadas para melhor compreensão da IA.
+O PDF do material é processado via `pymupdf4llm` (versão 1.27). O conteúdo é extraído de forma estruturada para Markdown, garantindo que tabelas e hierarquias sejam preservadas para melhor compreensão da IA.
+
+**Reparo de espaços nas tabelas.** A extração às vezes cola palavras dentro das células de tabela (ex.: `x < yse e somente sey > x`). A IA, ao receber o texto colado, pode "consertar" a frase do jeito errado. Por isso, logo após a conversão, `reparar_espacos_nas_tabelas()` compara cada trecho de célula com a **camada de texto do próprio PDF** e restaura o espaçamento original. O reparo é determinístico e seguro: só altera **espaços** (os demais caracteres precisam coincidir exatamente), só age quando o trecho aparece **uma única vez** no PDF, e não depende de disciplina nem de vocabulário. Cada reparo é listado no terminal (antes → depois).
 
 O sistema prioriza o nome `disciplina.pdf`, mas aceita **qualquer PDF único** na pasta do projeto (com qualquer nome). Se o PDF não render texto suficiente — por ser apenas digitalizações sem OCR possível, estar protegido ou corrompido — o programa aborta com um diagnóstico claro, em vez de gerar um material vazio.
 
 ### 3. Adaptação Pedagógica com Chunking (`modulos/llm/rewrite.py`)
-O material integral é processado em blocos de até **8.000 caracteres**, divididos respeitando fronteiras de parágrafo (para não cortar frases, listas ou tabelas no meio). Cada bloco recebe o **Sumário Global** como contexto para evitar perda de coesão. A IA adapta o **tom, exemplos e estrutura** conforme o perfil ILS — mas nunca a substância do conteúdo original (ver [Regras de Fidelidade e Validação](#-regras-de-fidelidade-e-validação) abaixo).
+Antes da adaptação, o material passa por um **recorte** (`LIMITE_DO_RECORTE`, hoje 14.000 caracteres), sempre cortado em fim de seção, para que o documento final caiba numa sessão de avaliação com alunos (`0` = adaptar o material completo).
+
+O texto é processado em blocos de até **8.000 caracteres**, divididos respeitando fronteiras de parágrafo (para não cortar frases, listas ou tabelas no meio). Cada bloco recebe o **Sumário Global** como contexto para evitar perda de coesão. A IA adapta o **tom, exemplos e estrutura** conforme o perfil ILS — mas nunca a substância do conteúdo original (ver [Regras de Fidelidade e Validação](#-regras-de-fidelidade-e-validação) abaixo).
 
 O prompt é **independente de disciplina**: funciona igualmente para Lógica, História, Química, Direito etc., sem conteúdo específico de uma área embutido.
 
-### 4. Geração de Sugestões Visuais (`modulos/llm/image_generator.py`)
-Para perfis **Visuais**, a IA insere tags `[SUGESTAO_IMAGEM]`. Este módulo identifica essas tags e as transforma em blocos de citação formatados com prompts detalhados para geração manual em IAs geradoras de imagem.
+### 4. Limpeza de LaTeX (`limpar_latex.py`)
+Um passo de segurança que varre o material adaptado em busca de sintaxe LaTeX residual (`$...$`, `$$...$$`, comandos como `\land`, `\Rightarrow`, `\sum`), convertendo-a para caracteres **Unicode** (¬, ∧, ∨, →, ⇒, ∑ etc.). Isso garante que o material final seja legível em qualquer dispositivo sem bibliotecas matemáticas. Valores monetários como `R$ 10` não são confundidos com fórmulas.
 
-### 5. Limpeza de LaTeX (`limpar_latex.py`)
-Um passo de segurança que varre o material adaptado em busca de sintaxe LaTeX residual (como `$...$`), convertendo-a para caracteres **Unicode** (como ¬, ∧, ∨, →). Isso garante que o material final seja legível em qualquer dispositivo sem necessidade de bibliotecas matemáticas complexas.
+### 5. Sugestões de Imagem e Blocos de Atividade
+- **Entrada — Visual/Verbal (`modulos/llm/image_generator.py`).** Para o perfil **Visual**, a IA insere tags `[SUGESTAO_IMAGEM: ...]`, que viram blocos de citação com um prompt detalhado. **O sistema não gera imagens:** o aluno usa esse prompt para gerar a figura manualmente em outra IA. Para o perfil **Verbal**, qualquer sugestão que tenha escapado é removida (o terminal informa quantas), para que o material Verbal não contenha nenhum elemento visual.
+- **Processamento — Ativo/Reflexivo (`modulos/llm/blocos_atividade.py`).** A IA marca atividades com `[TENTE_AGORA: ...]` (Ativo) ou `[PARE_E_REFLITA: ...]` (Reflexivo). Elas viram blocos com classe CSS própria (`.bloco-tente-agora` / `.bloco-pare-e-reflita`), o que permite **contá-las** no HTML final. Blocos do polo oposto são removidos, e se a IA gerar menos de 3 blocos do perfil o programa avisa que o material deve ser gerado de novo.
 
 ### 6. Geração da Página HTML Final (`modulos/pdf/gerador_html.py`)
 O material é renderizado em uma **página HTML autocontida** (CSS, SVG e logo embutidos; nenhuma dependência externa ou de rede), com identidade visual institucional. A página abre automaticamente no navegador ao final da execução. Para gerar o PDF, o aluno usa a impressão nativa do navegador (`Ctrl+P` / `⌘+P` → *“Salvar como PDF”*) — a página não adiciona botões para isso, já que o navegador resolve nativamente.
@@ -96,6 +105,16 @@ A função `detectar_vazamento_raciocinio()` varre cada bloco gerado em busca de
 
 Os padrões detectam a **forma** do comentário, nunca o assunto, para funcionar em qualquer disciplina sem bloquear conteúdo legítimo. Por exemplo: "a **tabela original** indica..." é sinalizado, enquanto "o **documento original** do Tratado de Tordesilhas" (História), "a **reação original** de Fischer" (Química) e "Tautologia/**Contradição**" (Lógica) passam sem alarme falso.
 
+Além disso, cada bloco adaptado é comparado com o original (`verificar_fidelidade_do_bloco()`, que confere, entre outros pontos, as linhas de tabela). O programa **não interrompe** a geração nesses casos, mas exibe um aviso destacado no terminal e na mensagem final:
+
+| Aviso no terminal | Significado |
+|---|---|
+| `ADAPTAÇÃO FICOU INCOMPLETA` | Um bloco voltou vazio da IA; ele entra no material com a marca `[ERRO NA ADAPTAÇÃO: ...]` seguida do texto original |
+| `POSSÍVEL PERDA DE FIDELIDADE` | O bloco adaptado perdeu conteúdo do professor (ex.: linhas de tabela) |
+| `ABAIXO DO MÍNIMO` | Menos blocos "Tente agora" / "Pare e reflita" do que o perfil exige |
+
+Em qualquer desses casos, o material **não deve ser usado com alunos** antes de ser gerado de novo.
+
 Detalhes de quando e por que cada regra foi criada estão no [CHANGELOG.md](CHANGELOG.md).
 
 ---
@@ -110,17 +129,18 @@ graph TD
     A --> C(gemini_config.py\nFallback automático entre modelos)
     C -->|Modelo Ativo| H
 
-    A --> D(leitor_pdf.py\npymupdf4llm)
+    A --> D(leitor_pdf.py\npymupdf4llm + reparo de tabelas)
     D -->|conteudo.md| H
 
     H(rewrite.py\nAdaptação com Chunking)
-    H -->|Markdown Adaptado| I
-    
-    I(image_generator.py\nFormatação de Sugestões)
-    I -->|Markdown com Prompts| L
+    H -->|Markdown Adaptado| L
 
     L(limpar_latex.py\nLimpeza Unicode)
-    L -->|Markdown Final| J
+    L --> I
+
+    I(image_generator.py\nSugestões de imagem)
+    I --> N(blocos_atividade.py\nTente agora / Pare e reflita)
+    N -->|Markdown Final| J
 
     J(gerador_html.py\nHTML + CSS de impressão)
     J --> K[(material_final.html)]
@@ -143,7 +163,7 @@ Não há dependências de sistema a instalar: o projeto usa apenas bibliotecas P
 ```bash
 # Clone o repositório
 git clone <url-do-repositorio>
-cd projeto_bkb
+cd Mestrado-projeto
 
 # Crie e ative o ambiente virtual
 python -m venv .venv
@@ -163,7 +183,14 @@ GEMINI_API_KEY=sua_chave_aqui
 
 > Obtenha sua chave em: [https://aistudio.google.com/app/apikey](https://aistudio.google.com/app/apikey)
 
-O sistema usa exclusivamente o Gemini, com fallback automático entre modelos (`gemini-2.5-flash` → `gemini-3.8-flash` → `gemini-3.1-flash-lite`) caso um deles atinja o limite de cota. Cada chamada tem um **timeout de 90s** — se o modelo não responder nesse prazo, o sistema não fica travado esperando.
+O sistema usa exclusivamente o Gemini, pelo SDK oficial **`google-genai`** (`genai.Client`). O comportamento das chamadas (`modulos/llm/gemini_config.py`) é:
+
+- **Fallback entre modelos:** `gemini-2.5-flash` → `gemini-3.8-flash` → `gemini-3.1-flash-lite`.
+- **Erros temporários** (cota 429, 500, 503, 504, falha de rede ou timeout): o mesmo modelo é tentado mais 2 vezes, com espera de 10 s e depois 20 s; persistindo, passa para o próximo modelo.
+- **Erros permanentes** (modelo inexistente, requisição inválida): passa direto para o próximo modelo.
+- **Chave inválida ou ausente:** o programa para na hora com uma mensagem clara, sem tentar os outros modelos.
+- **Timeout de 90 s** por chamada — o sistema não fica travado esperando.
+- **Modelo efetivo:** se o Google atender a chamada com um modelo diferente do pedido, o terminal avisa (ex.: `'gemini-2.5-flash' foi atendido pelo modelo 'gemini-3.5-flash-lite'`). Registre o modelo efetivo ao relatar resultados.
 
 ### Uso
 
@@ -177,7 +204,11 @@ python main.py
 3. Responda o questionário ILS no terminal e aguarde a adaptação.
 4. Ao final, a página HTML abre automaticamente no navegador. Para guardar uma cópia em PDF, use a impressão do próprio navegador (`Ctrl+P` / `⌘+P`) e escolha *“Salvar como PDF”*.
 
-Os arquivos gerados ficam em `materiais_gerados/`: a página `.html` e a versão bruta em `.md` do conteúdo retornado pela IA.
+Os arquivos gerados ficam em `materiais_gerados/`: a página `.html` e a versão em `.md` do conteúdo adaptado.
+
+> **Imagens (perfil Visual):** o material traz blocos "🎨 Sugestão de Imagem" com um prompt pronto. O aluno (ou o professor) cola esse prompt numa IA externa para gerar a figura. Antes de usar a figura, **confira-a com o material do professor** — a descrição da IA pode divergir do desenho original (ex.: um diagrama de conjuntos com a quantidade errada de círculos).
+
+> **Gerar vários materiais sem abrir o navegador:** defina `BROWSER=true` ao executar (`BROWSER=true python main.py`); o HTML é salvo normalmente, mas não é aberto.
 
 ---
 
@@ -196,6 +227,7 @@ Os arquivos gerados ficam em `materiais_gerados/`: a página `.html` e a versão
 - O arquivo `.env` **não deve ser versionado**. Para evitar vazamento de chaves de API, certifique-se de ter um arquivo `.gitignore` no projeto. O projeto foi atualizado com um arquivo pronto.
 - Os arquivos `.pdf` de origem e os conteúdos em `materiais_gerados/` e os arquivos temporários `.md` também são bloqueados pelo `.gitignore` para não lotar seu repositório.
 - Deve subir no GitHub apenas: `main.py`, `limpar_latex.py`, `requirements.txt`, `.gitignore`, a documentação (`README.md`, `CHANGELOG.md`, `Pre-Readme.md`) e a pasta `modulos/` (somente os `.py`, sem `__pycache__`).
-- O modelo Gemini é escolhido **automaticamente**, sem interação: o sistema tenta `gemini-2.5-flash` e, se houver falha ou estouro de cota, passa sozinho para `gemini-3.8-flash` e depois `gemini-3.1-flash-lite`.
+- O modelo Gemini é escolhido **automaticamente**, sem interação (ver [Configuração](#configuração)).
+- O título da capa vem de `NOME_DA_DISCIPLINA` em `main.py` (hoje `"Lógica de Programação"`). Para outro material, altere esse valor ou deixe-o vazio (`""`) para que o título seja deduzido do próprio PDF.
 - Existe um módulo legado `modulos/llm/assuntos_llm.py` (escolha de assunto pelo aluno) reservado para uma segunda versão do projeto — hoje o pipeline adapta o material integral da disciplina, sem essa escolha.
 - Para o histórico de correções de bugs e decisões de design, consulte o [CHANGELOG.md](CHANGELOG.md).

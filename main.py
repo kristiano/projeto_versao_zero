@@ -5,16 +5,19 @@ from modulos.aluno.questionario import aplicar_questionario, mapear_dimensoes, e
 from modulos.pdf.leitor_pdf import converter_pdf_para_md, identificar_disciplina
 from modulos.llm.rewrite import (
     LIMITE_DO_RECORTE,
+    MARCADOR_DE_FALHA,
     adaptar_material,
     dividir_em_blocos,
     limitar_escopo,
 )
 from modulos.llm.gemini_config import ErroAutenticacaoAPI
-from modulos.llm.image_generator import processar_imagens
+from modulos.llm.image_generator import processar_imagens, remover_sugestoes_de_imagem
 from modulos.llm.blocos_atividade import processar_blocos_de_atividade
 from modulos.pdf.gerador_html import gerar_html
+from limpar_latex import processar_markdown
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PASTA_DE_SAIDA = os.path.join(BASE_DIR, "materiais_gerados")
 
 # Mínimo de texto extraído para considerar que o PDF é adaptável. Abaixo disso,
 # provavelmente é um PDF só de imagens sem OCR possível, protegido ou corrompido.
@@ -84,19 +87,9 @@ if __name__ == "__main__":
     print("="*60)
     caminho_md = converter_pdf_para_md(CAMINHO_PDF)
 
-   
-   # --- CÓDIGO TESTE ---
-   # with open(caminho_md, "r", encoding="utf-8") as arquivo:
-    #    texto_completo = arquivo.read()
-        
-    #print(f"O arquivo tem {len(texto_completo)} caracteres.")
-    #print("Abaixo seguem os primeiros 500 caracteres gerados:")
-    #print(texto_completo[:500])
-
-    # Etapa 2.1 - Carregar todo o conteúdo do PDF como um único assunto
+    # Etapa 2.1 - Todo o conteúdo do PDF como um único assunto (a escolha de
+    # assunto pelo aluno fica para a v2; ver modulos/llm/assuntos_llm.py).
     print("\nCarregando todo o conteúdo da disciplina (arquivo único)...")
-    assunto_escolhido = "Conteúdo Integral da Disciplina"
-
     with open(caminho_md, "r", encoding="utf-8") as arquivo:
         texto_assunto = arquivo.read()
 
@@ -143,11 +136,12 @@ if __name__ == "__main__":
     print("\n" + "="*60)
     print("   ETAPA 3/4: ADAPTAÇÃO DO MATERIAL (pode levar alguns minutos)")
     print("="*60)
+    avisos_de_fidelidade = []
     try:
         material_adaptado = adaptar_material(
             dimensoes=dimensoes,
-            assunto=assunto_escolhido,
             texto=texto_assunto,
+            avisos_de_fidelidade=avisos_de_fidelidade,
         )
     except ErroAutenticacaoAPI as e:
         print("\n" + "="*60)
@@ -159,7 +153,7 @@ if __name__ == "__main__":
     # Se a cota/créditos se esgotaram em todos os provedores configurados durante
     # a adaptação, o(s) bloco(s) afetado(s) ficam marcados com este texto no lugar
     # do conteúdo adaptado — avisa claramente o usuário em vez de só reportar sucesso.
-    adaptacao_incompleta = "[ERRO NA ADAPTAÇÃO:" in material_adaptado
+    adaptacao_incompleta = MARCADOR_DE_FALHA in material_adaptado
     if adaptacao_incompleta:
         print("\n" + "="*60)
         print("   ⚠ ATENÇÃO: A ADAPTAÇÃO FICOU INCOMPLETA")
@@ -169,15 +163,32 @@ if __name__ == "__main__":
               "pode conter trechos não adaptados ou mensagens de erro no lugar do conteúdo. "
               "Revise o material e verifique sua cota/créditos antes de usá-lo.\n")
 
-    # Etapa 3.1 - Geração Multimodal de Imagens APENAS para aprendizes visuais
-    if dimensoes.get("entrada") == "Visual":
-        print("\nFormatando sugestões de imagem para perfil visual...")
-        material_adaptado = processar_imagens(material_adaptado)
+    # Perda de dados do professor (tabela omitida, notação lida de forma
+    # inventada): o material não pode ir para o aluno sem revisão.
+    fidelidade_comprometida = bool(avisos_de_fidelidade)
+    if fidelidade_comprometida:
+        print("\n" + "="*60)
+        print("   ⚠ ATENÇÃO: POSSÍVEL PERDA DE FIDELIDADE AO MATERIAL DO PROFESSOR")
+        print("="*60 + "\n")
+        for aviso in avisos_de_fidelidade:
+            print(f"   - {aviso}")
+        print("\nO material será salvo, mas NÃO deve ser usado na avaliação com alunos "
+              "sem revisão ou nova geração.\n")
 
-    # Etapa 3.2 - Pós-processamento de segurança (Limpeza de LaTeX residual)
-    from limpar_latex import processar_markdown
+    # Etapa 3.1 - Limpeza de segurança: LaTeX residual vira Unicode
     print("\nExecutando limpeza de segurança (LaTeX -> Unicode)...")
     material_adaptado = processar_markdown(material_adaptado)
+
+    # Etapa 3.2 - Sugestões de imagem (dimensão Entrada). O sistema não gera
+    # imagens: no perfil Visual a sugestão vira um prompt para o aluno gerar a
+    # figura em outra IA; no Verbal, qualquer sugestão que escapou é removida.
+    if dimensoes["entrada"] == "Visual":
+        print("\nFormatando sugestões de imagem para perfil visual...")
+        material_adaptado = processar_imagens(material_adaptado)
+    else:
+        material_adaptado, removidas = remover_sugestoes_de_imagem(material_adaptado)
+        if removidas:
+            print(f"\n{removidas} sugestão(ões) de imagem removida(s): o perfil Verbal não recebe figuras.")
 
     # Etapa 3.3 - Blocos de atividade da dimensão Processamento
     # ([TENTE_AGORA] para Ativo, [PARE_E_REFLITA] para Reflexivo) viram blocos
@@ -206,10 +217,11 @@ if __name__ == "__main__":
     caminho_html = gerar_html(
         material_adaptado=material_adaptado,
         assunto=titulo_da_capa,
+        pasta_saida=PASTA_DE_SAIDA,
     )
 
     print("\n" + "="*60)
-    if adaptacao_incompleta or processamento_incompleto:
+    if adaptacao_incompleta or processamento_incompleto or fidelidade_comprometida:
         print("   MATERIAL GERADO, MAS COM ADAPTAÇÃO INCOMPLETA (ver aviso acima)")
     else:
         print("   MATERIAL PERSONALIZADO GERADO COM SUCESSO!")

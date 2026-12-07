@@ -1,164 +1,223 @@
 # gemini_config.py
-# Configuração dinâmica do modelo Gemini com suporte a Fallback e Seleção Manual
+# Acesso ao Gemini pelo SDK oficial atual (google-genai), com nova tentativa
+# em erros temporários e fallback automático entre modelos.
+#
+# O SDK anterior (google-generativeai) foi descontinuado pela Google; a
+# migração manteve a mesma interface (criar_modelo / SmartModel.generate_content
+# e as duas exceções), então rewrite.py e assuntos_llm.py não mudaram de forma.
 
 import os
 import re
 import time
-import warnings
-from typing import Optional, List
+from pathlib import Path
+from typing import List, Optional
+
 from dotenv import load_dotenv
-import google.generativeai as genai
-from google.api_core.exceptions import (
-    ResourceExhausted, DeadlineExceeded, PermissionDenied, Unauthenticated, InvalidArgument,
-)
+from google import genai
+from google.genai import errors, types
 
 from modulos.utils.progresso import acompanhar_progresso
 
-warnings.filterwarnings("ignore")
-load_dotenv()
+# .env na raiz do projeto, independentemente da pasta de onde o programa é rodado.
+load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
-# Tempo máximo (em segundos) que uma única chamada ao Gemini pode ficar
-# aguardando resposta antes de ser considerada travada e abortada (o SDK
-# levanta DeadlineExceeded, que já é tratado pelo retry/fallback abaixo).
+# Tempo máximo que uma única chamada pode ficar aguardando resposta antes de
+# ser abortada (vira erro temporário e entra no retry/fallback abaixo).
 TIMEOUT_SEGUNDOS = 90
 
+# Modelos em ordem de preferência. Os três constam em client.models.list()
+# para a chave do projeto (conferido em 05/12/2026).
+MODELOS_EM_ORDEM_DE_PREFERENCIA = [
+    "gemini-2.5-flash",
+    "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
+]
+
+# Novas tentativas no MESMO modelo para erros temporários, antes do fallback.
+TENTATIVAS_EXTRAS_POR_MODELO = 2
+ESPERA_BASE_SEGUNDOS = 10
+
+# Códigos HTTP temporários: cota/limite de taxa (429), erro interno (500),
+# modelo sobrecarregado (503) e timeout do servidor (504).
+_CODIGOS_TEMPORARIOS = {429, 500, 503, 504}
+
+# Conteúdo acadêmico (ex.: história, saúde, direito) às vezes dispara os
+# filtros padrão; o material é do professor, então os filtros ficam abertos.
+_CONFIGURACOES_DE_SEGURANCA = [
+    types.SafetySetting(category=categoria, threshold="BLOCK_NONE")
+    for categoria in (
+        "HARM_CATEGORY_HARASSMENT",
+        "HARM_CATEGORY_HATE_SPEECH",
+        "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+        "HARM_CATEGORY_DANGEROUS_CONTENT",
+    )
+]
+
+
 class QuotaExceededError(Exception):
-    """Exceção personalizada para quando a cota do Gemini é esgotada em todos os modelos."""
-    pass
+    """Todos os modelos da lista falharam (cota, sobrecarga ou erro persistente)."""
+
 
 class ErroAutenticacaoAPI(Exception):
-    """Exceção para quando a GEMINI_API_KEY é inválida/expirada e o erro persiste após as tentativas."""
-    pass
+    """A GEMINI_API_KEY é inválida, expirada ou sem permissão."""
 
-_PADRAO_ERRO_API_KEY = re.compile(r'api[_ -]?key|unauthenticated|permission[_ -]?denied', re.IGNORECASE)
+
+_PADRAO_ERRO_API_KEY = re.compile(
+    r"api[_ -]?key|unauthenticated|permission[_ -]?denied", re.IGNORECASE
+)
+
 
 def _e_erro_de_api_key(e: Exception) -> bool:
-    """Identifica se o erro é relacionado à chave de API (inválida, revogada ou sem permissão),
-    e não a um problema temporário (cota, timeout) que faria sentido tentar outro modelo."""
-    if isinstance(e, (PermissionDenied, Unauthenticated)):
-        return True
-    if isinstance(e, InvalidArgument) and 'key' in str(e).lower():
+    """
+    Erro da chave (inválida, revogada, sem permissão) — trocar de modelo não
+    resolve, porque a mesma chave é usada em todos. A API devolve chave
+    inválida como 400 com 'API key not valid', por isso o texto também conta.
+    """
+    if isinstance(e, errors.APIError) and e.code in (401, 403):
         return True
     return bool(_PADRAO_ERRO_API_KEY.search(str(e)))
 
+
+def _e_erro_de_rede(e: Exception) -> bool:
+    """
+    Timeout ou falha de conexão. Reconhecido pela hierarquia de classes, e não
+    por import, porque o SDK troca de biblioteca HTTP entre versões (httpx na
+    1.x, httpx2 na 3.x) e as duas chamam a classe-base de TransportError.
+    """
+    if isinstance(e, (TimeoutError, ConnectionError)):
+        return True
+    return any(
+        classe.__name__ == "TransportError" and classe.__module__.split(".")[0] in ("httpx", "httpx2")
+        for classe in type(e).__mro__
+    )
+
+
+def _e_erro_temporario(e: Exception) -> bool:
+    if isinstance(e, errors.APIError):
+        return e.code in _CODIGOS_TEMPORARIOS
+    return _e_erro_de_rede(e)
+
+
+def texto_da_resposta(resposta) -> Optional[str]:
+    """Texto final da resposta (sem as partes de raciocínio), ou None se vazia/bloqueada."""
+    texto = resposta.text if resposta is not None else None
+    return texto if texto and texto.strip() else None
+
+
+def motivo_da_resposta_vazia(resposta) -> str:
+    """Motivo legível de uma resposta sem texto (bloqueio do prompt ou finish_reason)."""
+    if resposta is None:
+        return "sem resposta"
+    feedback = getattr(resposta, "prompt_feedback", None)
+    if feedback is not None and feedback.block_reason:
+        return f"prompt bloqueado ({feedback.block_reason})"
+    if resposta.candidates:
+        return f"finish_reason={resposta.candidates[0].finish_reason}"
+    return "nenhum candidato devolvido"
+
+
 class SmartModel:
     """
-    Wrapper para o GenerativeModel que implementa fallback automático entre modelos.
-    Se um modelo falhar (por cota ou erro de token), tenta o próximo da lista.
+    Chama o Gemini com fallback automático entre modelos: erro temporário
+    (cota, sobrecarga, timeout) tenta de novo no mesmo modelo com espera
+    crescente e, se persistir, passa ao próximo modelo da lista.
     """
-    def __init__(self, model_names: List[str], system_instruction: Optional[str] = None):
+
+    def __init__(self, cliente: genai.Client, model_names: List[str],
+                 system_instruction: Optional[str] = None):
+        self.cliente = cliente
         self.model_names = model_names
-        self.system_instruction = system_instruction
         self.current_model_index = 0
-        self._instanciar_modelo()
-
-    def _instanciar_modelo(self):
-        nome = self.model_names[self.current_model_index]
-        print(f"[SmartModel] Ativando modelo: {nome.replace('models/', '')}")
-        
-        # Configuração de segurança para evitar bloqueios em conteúdos acadêmicos
-        safety_settings = [
-            {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
-            {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
-            {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
-            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
-        ]
-
-        self.model = genai.GenerativeModel(
-            model_name=nome,
-            system_instruction=self.system_instruction,
-            safety_settings=safety_settings
+        self._modelos_informados = set()
+        self.config = types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            safety_settings=_CONFIGURACOES_DE_SEGURANCA,
+            http_options=types.HttpOptions(timeout=TIMEOUT_SEGUNDOS * 1000),  # em ms
         )
+        print(f"[SmartModel] Ativando modelo: {self.modelo_atual}")
 
-    def generate_content(self, *args, **kwargs):
-        max_retries_per_model = 2
+    @property
+    def modelo_atual(self) -> str:
+        return self.model_names[self.current_model_index]
 
-        # Se uma chamada anterior já esgotou todos os modelos, o índice fica
-        # além do fim da lista: sem esta guarda, o loop abaixo roda sobre um
-        # range vazio e a função cai no final retornando None silenciosamente.
+    def _chamar(self, conteudo):
+        with acompanhar_progresso(f"Aguardando resposta do Gemini ({self.modelo_atual})"):
+            resposta = self.cliente.models.generate_content(
+                model=self.modelo_atual, contents=conteudo, config=self.config
+            )
+        self._registrar_modelo_efetivo(resposta)
+        return resposta
+
+    def _registrar_modelo_efetivo(self, resposta):
+        """
+        A API pode atender um nome de modelo com outro modelo (redirecionamento
+        do lado do Google; visto em 05/12/2026: 'gemini-2.5-flash' respondido
+        por 'gemini-3.5-flash-lite'). Para a pesquisa, o modelo que conta é o
+        que de fato gerou o texto, então ele é informado uma vez por modelo.
+        """
+        efetivo = getattr(resposta, "model_version", None)
+        chave = (self.modelo_atual, efetivo)
+        if efetivo and chave not in self._modelos_informados:
+            self._modelos_informados.add(chave)
+            if efetivo != self.modelo_atual:
+                print(f"[SmartModel] Atenção: '{self.modelo_atual}' foi atendido pelo modelo '{efetivo}'.")
+
+    def generate_content(self, conteudo):
+        # Uma chamada anterior pode já ter esgotado a lista: sem esta guarda o
+        # laço abaixo não rodaria e a função devolveria None em silêncio.
         if self.current_model_index >= len(self.model_names):
             raise QuotaExceededError(
                 "Todos os modelos já falharam ou atingiram o limite de cota nesta execução. "
                 "Verifique sua chave de API ou tente novamente mais tarde."
             )
 
-        for model_attempt in range(self.current_model_index, len(self.model_names)):
-            for retry_attempt in range(max_retries_per_model + 1):
-                nome_modelo_atual = self.model_names[self.current_model_index].replace('models/', '')
+        while self.current_model_index < len(self.model_names):
+            for tentativa in range(TENTATIVAS_EXTRAS_POR_MODELO + 1):
                 try:
-                    with acompanhar_progresso(f"Aguardando resposta do Gemini ({nome_modelo_atual})"):
-                        return self.model.generate_content(
-                            *args,
-                            request_options={"timeout": TIMEOUT_SEGUNDOS},
-                            **kwargs,
-                        )
-
-                except (ResourceExhausted, DeadlineExceeded) as e:
-                    if retry_attempt < max_retries_per_model:
-                        espera = (retry_attempt + 1) * 10
-                        print(f"\n[!] Erro de limite ({type(e).__name__}) no modelo {self.model_names[self.current_model_index]}. "
-                              f"Aguardando {espera}s (tentativa {retry_attempt+1}/{max_retries_per_model})...")
-                        time.sleep(espera)
-                    else:
-                        print(f"\n[!] Limite persistente no modelo {self.model_names[self.current_model_index]}. Tentando fallback para o próximo modelo...")
-                        break # Tenta o próximo modelo da lista
-                
+                    return self._chamar(conteudo)
                 except Exception as e:
                     if _e_erro_de_api_key(e):
-                        # Erro de autenticação/chave inválida: trocar de modelo não ajuda,
-                        # pois a mesma GEMINI_API_KEY é usada em todos. Tentamos a mesma
-                        # chamada até 2 vezes no total e, se persistir, abortamos.
-                        max_tentativas_api_key = 2
-                        ultimo_erro = e
-                        for tentativa in range(2, max_tentativas_api_key + 1):
-                            print(f"\n[!] Erro de autenticação/chave de API detectado: {ultimo_erro}\n"
-                                  f"    Tentando novamente (tentativa {tentativa}/{max_tentativas_api_key})...")
-                            time.sleep(3)
-                            try:
-                                return self.model.generate_content(*args, **kwargs)
-                            except Exception as e2:
-                                ultimo_erro = e2
                         raise ErroAutenticacaoAPI(
-                            f"Falha de autenticação com a API do Gemini após {max_tentativas_api_key} tentativas. "
-                            f"Verifique se a GEMINI_API_KEY no arquivo .env é válida e está ativa. "
-                            f"Erro original: {ultimo_erro}"
-                        ) from ultimo_erro
+                            "Falha de autenticação com a API do Gemini. Verifique se a "
+                            "GEMINI_API_KEY no arquivo .env é válida e está ativa. "
+                            f"Erro original: {e}"
+                        ) from e
+                    if not _e_erro_temporario(e):
+                        print(f"\n[!] Erro no modelo {self.modelo_atual}: {e}")
+                        break  # erro permanente neste modelo (ex.: 404): próximo
+                    if tentativa < TENTATIVAS_EXTRAS_POR_MODELO:
+                        espera = (tentativa + 1) * ESPERA_BASE_SEGUNDOS
+                        print(f"\n[!] Erro temporário ({_resumo_do_erro(e)}) no modelo "
+                              f"{self.modelo_atual}. Aguardando {espera}s "
+                              f"(tentativa {tentativa + 1}/{TENTATIVAS_EXTRAS_POR_MODELO})...")
+                        time.sleep(espera)
+                    else:
+                        print(f"\n[!] Erro persistente no modelo {self.modelo_atual}.")
 
-                    print(f"\n[!] Erro inesperado no modelo {self.model_names[self.current_model_index]}: {e}")
-                    break # Tenta o próximo modelo
-
-            # Se chegou aqui, o modelo atual falhou. Muda para o próximo.
             self.current_model_index += 1
             if self.current_model_index < len(self.model_names):
-                self._instanciar_modelo()
-            else:
-                raise QuotaExceededError(
-                    "Todos os modelos falharam ou atingiram o limite de cota. "
-                    "Verifique sua chave de API ou tente novamente mais tarde."
-                )
+                print(f"[SmartModel] Fallback para o modelo: {self.modelo_atual}")
+
+        raise QuotaExceededError(
+            "Todos os modelos falharam ou atingiram o limite de cota. "
+            "Verifique sua chave de API ou tente novamente mais tarde."
+        )
+
+
+def _resumo_do_erro(e: Exception) -> str:
+    if isinstance(e, errors.APIError):
+        return f"HTTP {e.code} {e.status or ''}".strip()
+    return type(e).__name__
+
 
 def get_api_key() -> str:
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
-        raise ValueError("GEMINI_API_KEY não encontrada no arquivo .env.")
+        raise ErroAutenticacaoAPI("GEMINI_API_KEY não encontrada no arquivo .env.")
     return api_key
 
+
 def criar_modelo(system_instruction: Optional[str] = None) -> SmartModel:
-    """
-    Configura a SDK e cria o modelo com fallback automático.
-    Usa gemini-2.5-flash como modelo padrão.
-    """
-    api_key = get_api_key()
-    genai.configure(api_key=api_key)
-
-    # Lista de modelos em ordem de preferência (fallback automático).
-    # "gemini-2.5-pro" e "gemini-2.0-flash" foram descontinuados pela Google
-    # (retornam 404 "no longer available") e foram substituídos por modelos
-    # atuais, confirmados funcionais via teste real em 2026-10-01.
-    modelos_ordenados = [
-        "models/gemini-2.5-flash",
-        "models/gemini-3.8-flash",
-        "models/gemini-3.1-flash-lite",
-    ]
-
-    return SmartModel(model_names=modelos_ordenados, system_instruction=system_instruction)
+    """Cria o cliente do Gemini e o modelo com fallback automático."""
+    cliente = genai.Client(api_key=get_api_key())
+    return SmartModel(cliente, list(MODELOS_EM_ORDEM_DE_PREFERENCIA), system_instruction)
